@@ -215,7 +215,7 @@ function mpModel(plan,weeks,opt){
     var bgt=bgtW?(bgtW[w]||0):0;cG+=bgt;if(toDate)cGd+=bgt;
     if(workers>peak){peak=workers;peakWeek=w;}
     rows.push({week:w,entry:e,workers:workers,budget:budget,src:src,real:real,hasR:hasR,toDate:toDate,
-      diff:hasR?real-budget:null,pct:hasR&&budget?Math.round((real-budget)/budget*100):null,cumB:cB,cumR:cR,cumBd:cBd,
+      diff:hasR?budget-real:null,pct:hasR&&budget?Math.round((budget-real)/budget*100):null,cumB:cB,cumR:cR,cumBd:cBd,
       bgt:bgt,cumG:cG,cumGd:cGd});
   });
   // months: each week split over its working days
@@ -232,17 +232,17 @@ function mpModel(plan,weeks,opt){
   var months=Object.keys(mon).sort().map(function(k){return mon[k];});
   var mb=0,mr=0,mbd=0,mg=0;
   months.forEach(function(m){mb+=m.budget;mr+=m.real;mbd+=m.budgetToDate;m.cumB=mb;m.cumR=mr;m.cumBd=mbd;mg+=m.bgt;m.cumG=mg;
-    m.diff=m.hasR?m.real-m.budgetToDate:null;m.pct=m.hasR&&m.budgetToDate?Math.round((m.real-m.budgetToDate)/m.budgetToDate*100):null;});
+    m.diff=m.hasR?m.budgetToDate-m.real:null;m.pct=m.hasR&&m.budgetToDate?Math.round((m.budgetToDate-m.real)/m.budgetToDate*100):null;});
   var tot={budget:cB,budgetToDate:cBd,real:cR,remaining:cB-cBd,eac:cR+(cB-cBd),
-    diff:cutoff?cR-cBd:null,pct:cutoff&&cBd?Math.round((cR-cBd)/cBd*100):null,
+    diff:cutoff?cBd-cR:null,pct:cutoff&&cBd?Math.round((cBd-cR)/cBd*100):null,
     peak:peak,peakWeek:peakWeek,start:all[0]||"",end:all[all.length-1]||"",cutoff:cutoff,weeks:all.length};
-  tot.eacDiff=tot.eac-cB;
+  tot.eacDiff=cB-tot.eac;
   var pw=rows.filter(function(r){return r.src==="plan";});      // the weeks the plan covers (the budget may run longer)
   tot.planStart=pw.length?pw[0].week:"";tot.planEnd=pw.length?pw[pw.length-1].week:"";tot.planWeeks=pw.length;
   // € budget: total, to date, variances of the real against it
   tot.hasBgt=!!bgtW&&cG>0;tot.bgt=cG;tot.bgtToDate=cGd;tot.bgtRemaining=cG-cGd;
-  tot.bgtDiff=tot.hasBgt&&cutoff?cR-cGd:null;tot.bgtPct=tot.bgtDiff!==null&&cGd?Math.round(tot.bgtDiff/cGd*100):null;
-  tot.eacBgtDiff=tot.hasBgt?tot.eac-cG:null;
+  tot.bgtDiff=tot.hasBgt&&cutoff?cGd-cR:null;tot.bgtPct=tot.bgtDiff!==null&&cGd?Math.round(tot.bgtDiff/cGd*100):null;
+  tot.eacBgtDiff=tot.hasBgt?cG-tot.eac:null;
   var companies=Object.keys(comp).map(function(k){return comp[k];}).sort(function(a,b){return (b.real+b.budget)-(a.real+a.budget);});
   var activities=Object.keys(acts).map(function(k){return acts[k];}).sort(function(a,b){return (b.real+b.budget)-(a.real+a.budget);});
   var srcList=Object.keys(srcs).map(function(k){return srcs[k];}).sort(function(a,b){return b.real-a.real;});
@@ -536,10 +536,10 @@ function MpOverview({M,M0,filtered,fWbs,knownActs,onOpenWeek,onAlignPlan,bRec,me
       <InvBig label="Planned · whole duration" value={t.budget} unit="h" colour={MP_COL_BUDGET} sub={t.planStart?fmtDate(t.planStart)+" → "+fmtDate(addCalDays(t.planEnd,6))+" · "+t.planWeeks+" weeks":""}/>
       <InvBig label="Planned to date" value={t.cutoff?t.budgetToDate:null} unit="h" colour={MP_COL_BUDGET} sub={t.cutoff?"to W"+mpIsoWeek(t.cutoff):"no real hours yet"}/>
       <InvBig label="Spent to date" value={t.real} unit="h" colour={MP_COL_REAL} sub={rate&&t.real?eur(t.real)+" at "+invFmt(rate,2)+" €/h":""}/>
-      {hasB&&<InvBig label="Variance vs budget" value={t.bgtDiff} unit="h" colour={t.bgtDiff===null?null:mpVarCol(t.bgtPct)} sub={t.bgtPct===null?"spent − budget to date":(t.bgtPct>0?"+":"")+t.bgtPct+" % · "+(rate?eur(t.bgtDiff)+" · ":"")+(t.bgtDiff>0?"overspent":t.bgtDiff<0?"under budget":"on budget")}/>}
-      <InvBig label="Variance vs planned" value={t.diff} unit="h" colour={t.diff===null?null:mpVarCol(t.pct)} sub={t.pct===null?"spent − planned to date":(t.pct>0?"+":"")+t.pct+" % · "+(t.diff>0?"above plan":t.diff<0?"below plan":"on plan")}/>
+      {hasB&&<InvBig label="Variance vs budget" value={t.bgtDiff} unit="h" colour={t.bgtDiff===null?null:mpVarCol(t.bgtPct)} sub={t.bgtPct===null?"budget − spent to date":(t.bgtPct>0?"+":"")+t.bgtPct+" % · "+(rate?eur(t.bgtDiff)+" · ":"")+(t.bgtDiff<0?"overspent":t.bgtDiff>0?"under budget":"on budget")}/>}
+      <InvBig label="Variance vs planned" value={t.diff} unit="h" colour={t.diff===null?null:mpVarCol(t.pct)} sub={t.pct===null?"planned − spent to date":(t.pct>0?"+":"")+t.pct+" % · "+(t.diff<0?"above plan":t.diff>0?"below plan":"on plan")}/>
       <InvBig label="Remaining planned" value={t.remaining} unit="h" sub="plan after the cut-off"/>
-      <InvBig label="Forecast at completion" value={t.eac} unit="h" colour={(hasB?t.eacBgtDiff:t.eacDiff)>0?"#b3302a":"#1e6b3a"} sub={"spent + remaining planned · "+(hasB?mpSigned(t.eacBgtDiff)+" h vs budget"+(rate?" ("+eur(t.eacBgtDiff)+")":""):mpSigned(t.eacDiff)+" h vs planned")}/>
+      <InvBig label="Forecast at completion" value={t.eac} unit="h" colour={(hasB?t.eacBgtDiff:t.eacDiff)<0?"#b3302a":"#1e6b3a"} sub={"spent + remaining planned · "+(hasB?mpSigned(t.eacBgtDiff)+" h vs budget"+(rate?" ("+eur(t.eacBgtDiff)+")":""):mpSigned(t.eacDiff)+" h vs planned")}/>
       <InvBig label="Peak workers" value={t.peak} sub={t.peakWeek?"W"+mpIsoWeek(t.peakWeek)+" · "+fmtDate(t.peakWeek):""}/>
     </div>
     {!filtered&&(bRec||isAdmin)&&<div className="card" style={{marginBottom:14}}>
@@ -811,7 +811,7 @@ function mpOpenReport(M,bRec,notes,filterLabel,bWbs){
   // WBS / activities
   if(M.activities.length){
     html+='<h2>By WBS</h2><table><thead><tr><th>WBS</th><th>Planned</th><th>Planned to date</th><th>Real</th><th>Variance vs planned to date</th><th>Share of real</th></tr></thead><tbody>';
-    M.activities.forEach(function(a){var d=a.real-a.budgetToDate;html+='<tr><td>'+esc(a.name)+'</td><td>'+h(a.budget)+'</td><td>'+h(a.budgetToDate)+'</td><td>'+h(a.real)+'</td><td'+vc(d,a.budgetToDate)+'>'+sg(d)+'</td><td>'+(t.real&&a.real?Math.round(a.real/t.real*100)+" %":"—")+'</td></tr>';});
+    M.activities.forEach(function(a){var d=a.budgetToDate-a.real;html+='<tr><td>'+esc(a.name)+'</td><td>'+h(a.budget)+'</td><td>'+h(a.budgetToDate)+'</td><td>'+h(a.real)+'</td><td'+vc(d,a.budgetToDate)+'>'+sg(d)+'</td><td>'+(t.real&&a.real?Math.round(a.real/t.real*100)+" %":"—")+'</td></tr>';});
     html+='</tbody></table>';
   }
   var cos=M.companies.filter(function(c){return c.real>0;});
@@ -1016,7 +1016,7 @@ function MpWeeks({M,onOpen,can}){
     <table className="tbl tbl-cards" style={{fontSize:12,margin:0}}>
       <thead><tr>
         <th>Week</th><th style={{textAlign:"right"}}>Workers</th>{M.tot.hasBgt&&<th style={{textAlign:"right"}}>Budget</th>}<th style={{textAlign:"right"}}>Planned</th><th style={{textAlign:"right"}}>Real</th>
-        <th style={{textAlign:"right"}} title="Real − planned">Variance</th>
+        <th style={{textAlign:"right"}} title="Planned − real (< 0 = more hours spent than planned)">Variance</th>
         <th style={{textAlign:"right"}} title={"Running totals: "+(M.tot.hasBgt?"budget / ":"")+"planned / real"}>Cumul. {M.tot.hasBgt?"B / ":""}P / R</th>
         <th style={{textAlign:"right"}} title="Running variance to date">Cumul. var.</th>
         <th>Companies</th><th>Note</th>
@@ -1053,7 +1053,7 @@ function MpMonths({M}){
     <div className="card" style={{padding:0,overflowX:"auto",marginBottom:12}}>
       <table className="tbl tbl-cards" style={{fontSize:12,margin:0}}>
         <thead><tr><th>Month</th>{hasB&&<th style={{textAlign:"right"}}>Budget</th>}<th style={{textAlign:"right"}}>Planned</th><th style={{textAlign:"right"}} title="Planned hours of the weeks up to the cut-off">Planned to date</th>
-          <th style={{textAlign:"right"}}>Real</th><th style={{textAlign:"right"}} title="Real − planned to date">Variance</th>
+          <th style={{textAlign:"right"}}>Real</th><th style={{textAlign:"right"}} title="Planned − real to date (< 0 = more hours spent than planned)">Variance</th>
           {hasB&&<th style={{textAlign:"right"}}>Cumul. budget</th>}<th style={{textAlign:"right"}}>Cumul. planned</th><th style={{textAlign:"right"}}>Cumul. real</th><th style={{minWidth:140}}></th></tr></thead>
         <tbody>
           {M.months.map(function(m){
@@ -1081,12 +1081,12 @@ function MpMonths({M}){
             <td data-l="Planned to date" style={{textAlign:"right",fontFamily:"var(--font-mono)"}}>{t.cutoff?invFmt(t.budgetToDate,0):"—"}</td>
             <td data-l="Real" style={{textAlign:"right",fontFamily:"var(--font-mono)",fontWeight:800,color:MP_COL_REAL}}>{invFmt(t.real,0)}</td>
             <td data-l="Variance" style={{textAlign:"right",fontFamily:"var(--font-mono)",fontWeight:800,color:mpVarCol(t.pct)}}>{t.diff===null?"—":mpSigned(t.diff)}{t.pct!==null?<span style={{fontSize:10,marginLeft:4}}>{(t.pct>0?"+":"")+t.pct}%</span>:null}</td>
-            <td data-l="Forecast" colSpan={hasB?4:3} style={{fontSize:11.5,color:"#555"}}>Remaining planned {invFmt(t.remaining,0)} h · forecast at completion <b style={{color:(hasB?t.eacBgtDiff:t.eacDiff)>0?"#b3302a":"#1e6b3a"}}>{invFmt(t.eac,0)} h ({hasB?mpSigned(t.eacBgtDiff)+" vs budget":mpSigned(t.eacDiff)+" vs planned"})</b></td>
+            <td data-l="Forecast" colSpan={hasB?4:3} style={{fontSize:11.5,color:"#555"}}>Remaining planned {invFmt(t.remaining,0)} h · forecast at completion <b style={{color:(hasB?t.eacBgtDiff:t.eacDiff)<0?"#b3302a":"#1e6b3a"}}>{invFmt(t.eac,0)} h ({hasB?mpSigned(t.eacBgtDiff)+" vs budget":mpSigned(t.eacDiff)+" vs planned"})</b></td>
           </tr>
         </tbody>
       </table>
     </div>
-    <div style={{fontSize:11,color:"#9b968b"}}>A week across two months is split by working day (Mon–Sat). Variance = real − planned hours of the weeks up to the cut-off (W{t.cutoff?mpIsoWeek(t.cutoff):"—"}).</div>
+    <div style={{fontSize:11,color:"#9b968b"}}>A week across two months is split by working day (Mon–Sat). Variance = planned − real hours of the weeks (negative = more hours spent than planned) up to the cut-off (W{t.cutoff?mpIsoWeek(t.cutoff):"—"}).</div>
   </div>;
 }
 
@@ -1098,10 +1098,10 @@ function MpCompanies({M}){
   return <div className="card" style={{padding:0,overflowX:"auto"}}>
     <table className="tbl tbl-cards" style={{fontSize:12,margin:0}}>
       <thead><tr><th>Company</th><th style={{textAlign:"right"}}>Planned</th><th style={{textAlign:"right"}}>Planned to date</th>
-        <th style={{textAlign:"right"}}>Real</th><th style={{textAlign:"right"}} title="Real − planned to date">Variance</th><th style={{textAlign:"right"}}>Share of real</th>
+        <th style={{textAlign:"right"}}>Real</th><th style={{textAlign:"right"}} title="Planned − real to date (< 0 = more hours spent than planned)">Variance</th><th style={{textAlign:"right"}}>Share of real</th>
         <th style={{textAlign:"right"}}>Weeks present</th></tr></thead>
       <tbody>{list.map(function(c){
-        var d=c.budgetToDate||c.real?c.real-c.budgetToDate:null;
+        var d=c.budgetToDate||c.real?c.budgetToDate-c.real:null;
         var pct=c.budgetToDate?Math.round(d/c.budgetToDate*100):null;
         return <tr key={c.key}>
           <td className="card-main" style={{fontWeight:600}}>{c.name}</td>
@@ -1159,10 +1159,10 @@ function MpActivities({M,onPick}){
     {switcher}
     <table className="tbl tbl-cards" style={{fontSize:12,margin:0}}>
       <thead><tr><th>{hasSrc?"WBS (webapp)":"Activity"}</th><th style={{textAlign:"right"}}>Planned</th><th style={{textAlign:"right"}}>Planned to date</th>
-        <th style={{textAlign:"right"}}>Real</th><th style={{textAlign:"right"}} title="Real − planned to date">Variance</th><th style={{textAlign:"right"}}>Share of real</th>
+        <th style={{textAlign:"right"}}>Real</th><th style={{textAlign:"right"}} title="Planned − real to date (< 0 = more hours spent than planned)">Variance</th><th style={{textAlign:"right"}}>Share of real</th>
         <th>Companies</th></tr></thead>
       <tbody>{list.map(function(a){
-        var d=a.budgetToDate||a.real?a.real-a.budgetToDate:null;
+        var d=a.budgetToDate||a.real?a.budgetToDate-a.real:null;
         var pct=a.budgetToDate?Math.round(d/a.budgetToDate*100):null;
         var cos=Object.keys(a.byCompany).sort(function(x,y){return a.byCompany[y]-a.byCompany[x];});
         var srcs=Object.keys(a.bySrc).sort(function(x,y){return a.bySrc[y]-a.bySrc[x];});
