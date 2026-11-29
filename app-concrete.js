@@ -30,7 +30,7 @@
 // _invHas, invCanDelete, _invUpsert, _invRemove (app-inventory).
 // ===========================================================================
 
-var CON_VERSION="2026-11-29-b";
+var CON_VERSION="2026-11-29-c";
 var CON_UNIT="m³";
 var CON_DEFAULT_TYPES=["C15 blinding","C30/37","C40/50","C50/60","C60/75"];
 var CON_WARN_PCT=3;            // a variance above this % of the theoretical is flagged
@@ -448,9 +448,9 @@ function ConcreteView({types,saveTypes,wbs,saveWbs,pours,savePours,cutoffs,saveC
   var edit=canEdit&&!window._ppReadOnly;
   var realIx=conRealIndex(pours);
   var common={types:types,wbs:wbs,pours:pours,realIx:realIx,zones:zones,edit:edit,saveTypes:saveTypes,saveWbs:saveWbs,savePours:savePours,cutoffs:cutoffs,saveCutoffs:saveCutoffs,schedules:schedules||[],schedIx:schedIx,wbsEff:wbsEff};
-  // Four tabs, one job each: Dashboard (read only), WBS (the one table where quantities are typed),
-  // Cut-off (progress %, RTS, explanation), Pours (register, suppliers). Types = a dialog of the WBS tab.
-  var TABS=[["overview","📊 Dashboard"],["wbs","🧱 WBS"],["cutoff","💰 Cut-off"],["pours","🚚 Pours"]];
+  // One job per tab: Dashboard (read only), WBS (the one table where quantities are typed),
+  // Cut-off (progress %, RTS, explanation), Analysis (variances, read only), Pours (register, suppliers). Types = a dialog of the WBS tab.
+  var TABS=[["overview","📊 Dashboard"],["wbs","🧱 WBS"],["cutoff","💰 Cut-off"],["analysis","📉 Analysis"],["pours","🚚 Pours"]];
   return <div>
     <div className="page-hdr">
       <div>
@@ -468,6 +468,7 @@ function ConcreteView({types,saveTypes,wbs,saveWbs,pours,savePours,cutoffs,saveC
     {tab==="wbs"&&<ConWbsList {...common}/>}
     {tab==="pours"&&<ConPours {...common}/>}
     {tab==="cutoff"&&<ConCutoff {...common}/>}
+    {tab==="analysis"&&<ConAnalysis {...common} onGo={setTab}/>}
   </div>;
 }
 
@@ -552,23 +553,7 @@ function ConOverview({types,saveTypes,wbs,rawWbs,saveWbs,edit,pours,savePours,re
       <ConCurve s={s} refs={[{v:theoShown,label:"total budget",col:CON_COL_PLAN},{v:dwgShown,label:"total drawings",col:"#8a3a1c"}]} earned={ep}/>
     </>:<div style={{fontSize:12,color:"#888",marginBottom:12}}>No curve yet: give the WBS a start and a finish date, or enter pours.</div>}
 
-    {ep.length>0&&<>
-      <div className="card-title" style={{fontSize:15}}>Loss / gain of concrete, per cut-off <span style={{fontSize:12,fontWeight:400,color:"#888"}}>— progress typed by hand</span></div>
-      <div style={{overflowX:"auto",marginBottom:14}}><table className="tbl">
-        <thead><tr><th>Cut-off</th><th style={R}>Budget (WBS with %)</th><th style={R}>Progress</th><th style={R}>Earned</th><th style={R}>Poured</th><th style={R}>Gain (+) / loss (−)</th><th style={R}>%</th>
-          <th style={R} title="Remain to be spent, real: typed by hand at the cut-off, on every WBS">RTS real</th><th style={R} title="Poured (all WBS) + RTS real">EOS</th><th style={R} title="Budget − EOS of every WBS">Budget − EOS</th><th style={R}>WBS without %</th></tr></thead>
-        <tbody>{ep.slice().reverse().map(function(p){
-          return <tr key={p.cutoff.id}><td><b>{fmtDate(p.date)}</b>{p.label?" — "+p.label:""}{p.closed?" 🔒":""}</td>
-            <td style={R}>{conFmt(p.theo)}</td><td style={R}>{p.theo>0?(p.earned/p.theo*100).toFixed(1)+"%":"—"}</td>
-            <td style={R}>{conFmt(p.earned)}</td><td style={R}>{conFmt(p.real)}</td>
-            <td style={Object.assign({fontWeight:700,color:conLossCol(p.variance)},R)}>{(p.variance>0?"+":"")+conFmt(p.variance)}</td>
-            <td style={Object.assign({color:conLossCol(p.variance)},R)}>{conPct(p.varPct)}</td>
-            <td style={Object.assign({color:p.nRtsMissing?"#b35c00":undefined},R)} title={p.nRtsMissing?p.nRtsMissing+" WBS with something left and no RTS real typed (counted 0)":""}>{conFmt(p.rtsReal||0)}{p.nRtsMissing?" ⚠":""}</td>
-            <td style={Object.assign({fontWeight:600},R)}>{p.eac===null?"—":conFmt(p.eac)}</td>
-            <td style={Object.assign({fontWeight:700,color:conLossCol(p.eacVar)},R)}>{p.eacVar===null?"—":<>{(p.eacVar>0?"+":"")+conFmt(p.eacVar)} <span style={{fontWeight:400,fontSize:11}}>{conPct(p.eacPct)}</span></>}</td>
-            <td style={Object.assign({color:p.nNoPct?"#ef6c00":"#888"},R)}>{p.nNoPct?p.nNoPct+" ("+conFmt(p.realNoPct)+" poured)":"—"}</td></tr>;
-        })}</tbody></table></div>
-    </>}
+    {ep.length>0&&<div style={{margin:"4px 0 12px"}}><button className="btn btn-sm" onClick={function(){onGo("analysis");}} title="Gain / loss vs budget and vs drawings per WBS, zone, type and cut-off">📉 See the variances (Analysis)</button></div>}
 
     <div style={{fontSize:11,color:"#888"}}>Nothing here estimates progress. The loss or gain of concrete exists only at a cut-off: earned = budget × the progress % typed for each WBS, against the volume poured up to that date, on the WBS that have a %. {pastReal?"Planned = real for the past: up to today the planned is what was poured; what is left of each WBS's theoretical (theoretical − poured) is spread evenly from tomorrow, or its start if later, to its finish — on its finish for a complete WBS; an over-pour never raises the planned, which always adds up to the theoretical.":"Planned = theoretical spread evenly between each WBS's start and finish."} Poured = the pours.</div>
   </div>;
@@ -1570,6 +1555,130 @@ function ConPasteModal({types,wbs,saveTypes,onImport,onClose}){
   </InvModal>;
 }
 
+// ---------------------------------------------------------------- analysis (variances)
+// Read only. Every variance = reference − real (loss < 0, red). At the cut-off chosen (default the
+// latest): tiles, WBS ranked from the worst loss with diverging bars, per zone, per type, and the
+// history of the cut-offs. Budget / Drawings / Both = what is shown (localStorage pp_con_anbasis).
+function ConVarBar({v,max,pct}){
+  if(v===null||v===undefined)return <span style={{color:"#bbb"}}>—</span>;
+  var w=max>CON_EPS?Math.min(1,Math.abs(v)/max)*50:0,col=conLossCol(v)||"#999";
+  return <div style={{display:"flex",alignItems:"center",gap:6,minWidth:190}}>
+    <div style={{position:"relative",width:110,height:10,background:"#f2f0eb",borderRadius:3,flex:"none"}}>
+      <div style={{position:"absolute",left:"50%",top:-2,bottom:-2,width:1,background:"#bbb"}}/>
+      <div style={{position:"absolute",top:0,bottom:0,borderRadius:3,background:col,opacity:.8,left:v<0?(50-w)+"%":"50%",width:w+"%"}}/>
+    </div>
+    <span style={{fontWeight:700,color:conLossCol(v),fontVariantNumeric:"tabular-nums",whiteSpace:"nowrap"}}>{(v>0?"+":"")+conFmt(v)}{pct!==null&&pct!==undefined&&<span style={{fontSize:10,fontWeight:400,marginLeft:4}}>{conPct(pct)}</span>}</span>
+  </div>;
+}
+function ConAnalysis({types,wbs,pours,cutoffs,zones,onGo}){
+  cutoffs=cutoffs||[];
+  var sorted=cutoffs.filter(function(c){return c.date&&isValidDate(c.date);}).slice().sort(function(a,b){return a.date<b.date?1:a.date>b.date?-1:0;});
+  const [curId,setCurId]=useState(sorted[0]?sorted[0].id:"");
+  const [typeId,setTypeId]=useState("");
+  const [zone,setZone]=useState("");
+  const [all,setAll]=useState(false);
+  const [basis,setBasisS]=useState(function(){try{var v=localStorage.getItem("pp_con_anbasis");return v==="dwg"||v==="both"?v:"budget";}catch(e){return "budget";}});
+  function setBasis(v){setBasisS(v);try{localStorage.setItem("pp_con_anbasis",v);}catch(e){}}
+  var cur=cutoffs.find(function(c){return c.id===curId;})||sorted[0]||null;
+  if(!cur)return <div className="empty"><div className="empty-ico">📉</div><div className="empty-txt">The variances are measured at a cut-off, against the progress % typed for each WBS. No cut-off yet.</div>
+    <div style={{marginTop:12}}><button className="btn btn-pri" onClick={function(){onGo("cutoff");}}>Go to the cut-offs</button></div></div>;
+  var showB=basis!=="dwg",showD=basis!=="budget";
+  var allIds=types.map(function(t){return t.id;}),typeIds=typeId?[typeId]:allIds;
+  var list=wbs.filter(function(w){return !zone||w.zone===zone;});
+  var rows=conCutoffRows(cur,list,pours,typeIds);
+  var tot=conCutoffTotals(rows);
+  var R={textAlign:"right"};
+  // WBS ranked from the worst loss (on the budget, or on the drawings when only they are shown)
+  var key=basis==="dwg"?"varDwg":"variance";
+  var ranked=rows.filter(function(r){return r[key]!==null&&r[key]!==undefined&&Math.abs(r[key])>CON_EPS;}).sort(function(a,b){return a[key]-b[key];});
+  var shown=all?ranked:ranked.slice(0,15);
+  var maxV=Math.max.apply(null,[CON_EPS].concat(rows.map(function(r){return Math.max(Math.abs(r.variance||0),Math.abs(r.varDwg||0));})));
+  function block(label,ws,tids){var t=conCutoffTotals(conCutoffRows(cur,ws,pours,tids));return{label:label,t:t};}
+  var zoneNames=[...new Set(list.map(function(w){return w.zone||"";}))].sort();
+  var byZone=zone?[]:zoneNames.map(function(z){return block(z||"(no zone)",list.filter(function(w){return (w.zone||"")===z;}),typeIds);}).filter(function(x){return x.t.nPct||x.t.nDwg;});
+  var byType=typeId?[]:conSortTypes(types).map(function(t){return block(t.name,list,[t.id]);}).filter(function(x){return x.t.nPct||x.t.nDwg;});
+  var ztMax=Math.max.apply(null,[CON_EPS].concat(byZone.concat(byType).map(function(x){return Math.max(Math.abs(x.t.variance||0),Math.abs(x.t.nDwg?x.t.varDwg:0));})));
+  function sumTable(title,items){
+    if(items.length<2)return null;
+    return <div style={{flex:"1 1 480px",minWidth:0}}>
+      <div className="card-title" style={{fontSize:14}}>{title}</div>
+      <div style={{overflowX:"auto",marginBottom:14}}><table className="tbl" style={{fontSize:12}}>
+        <thead><tr><th>{title.replace("Per ","")}</th><th style={R}>WBS with %</th>
+          {showB&&<th title="Budget unlocked − poured">vs budget</th>}{showD&&<th title="Drawings unlocked − poured (WBS with drawings)">vs drawings</th>}
+          {showB&&<th style={R} title="Budget − EOS (poured + RTS real)">Budget − EOS</th>}{showD&&<th style={R} title="Drawings − EOS">Drawings − EOS</th>}</tr></thead>
+        <tbody>{items.map(function(x){var t=x.t;
+          return <tr key={x.label}><td><b>{x.label}</b></td><td style={R}>{t.nPct}</td>
+            {showB&&<td>{t.nPct?<ConVarBar v={t.variance} max={ztMax} pct={t.varPct}/>:"—"}</td>}
+            {showD&&<td>{t.nDwg?<ConVarBar v={t.varDwg} max={ztMax} pct={t.varDwgPct}/>:<span style={{color:"#bbb"}}>—</span>}</td>}
+            {showB&&<td style={Object.assign({fontWeight:600,color:conLossCol(t.eacVar)},R)}>{t.eacVar===null?"—":(t.eacVar>0?"+":"")+conFmt(t.eacVar)}</td>}
+            {showD&&<td style={Object.assign({fontWeight:600,color:conLossCol(t.eacVarDwg)},R)}>{t.eacVarDwg===null?"—":(t.eacVarDwg>0?"+":"")+conFmt(t.eacVarDwg)}</td>}</tr>;})}</tbody></table></div></div>;
+  }
+  // history: every cut-off, same filters
+  var hist=sorted.map(function(c){return{c:c,t:conCutoffTotals(conCutoffRows(c,list,pours,typeIds))};}).filter(function(x){return x.t.nPct;});
+  var hMax=Math.max.apply(null,[CON_EPS].concat(hist.map(function(x){return Math.max(Math.abs(x.t.variance||0),Math.abs(x.t.nDwg?x.t.varDwg:0));})));
+  var wbsZones=[...new Set(wbs.map(function(w){return w.zone;}).filter(Boolean))];
+  function big(label,v,sub,bg){return <InvBig bg={bg} label={label} value={v===null||v===undefined?null:v} unit={CON_UNIT} colour={v===null||v===undefined?null:conLossCol(v)} sub={sub}/>;}
+  return <div>
+    <div className="filter-bar">
+      <select value={cur.id} onChange={function(e){setCurId(e.target.value);}} style={{width:"auto",fontWeight:700}}>
+        {sorted.map(function(c){return <option key={c.id} value={c.id}>{fmtDate(c.date)}{c.label?" — "+c.label:""}{c.closed?" 🔒":""}</option>;})}
+      </select>
+      <ConTypeFilter types={types} value={typeId} onChange={setTypeId}/>
+      <ConZoneSelect zones={[...new Set((zones||[]).concat(wbsZones))]} value={zone} onChange={setZone} all/>
+      <div style={{flex:1}}/>
+      <span style={{display:"inline-flex",alignItems:"center",gap:4}}>
+        <span style={{fontSize:11,color:"#888",fontWeight:600}}>Show</span>
+        <button className={"fchip"+(basis==="budget"?" on":"")} onClick={function(){setBasis("budget");}}>Budget vs real</button>
+        <button className={"fchip"+(basis==="dwg"?" on":"")} onClick={function(){setBasis("dwg");}}>Drawings vs real</button>
+        <button className={"fchip"+(basis==="both"?" on":"")} onClick={function(){setBasis("both");}}>Both</button>
+      </span>
+    </div>
+    <div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:12}}>
+      {showB&&big("Gain (+) / loss (−) vs budget",tot.nPct?tot.variance:null,tot.nPct?"budget unlocked "+conFmt(tot.earned)+" − poured "+conFmt(tot.real)+" ("+conPct(tot.varPct)+") · "+tot.nPct+" WBS with %":"no WBS with a %",CON_BG_BUD)}
+      {showD&&big("Gain (+) / loss (−) vs drawings",tot.nDwg?tot.varDwg:null,tot.nDwg?"drawings unlocked "+conFmt(tot.earnedDwg)+" − poured "+conFmt(tot.realDwg)+" ("+conPct(tot.varDwgPct)+") · "+tot.nDwg+" WBS":"no WBS with a % and drawings",CON_BG_DWG)}
+      {showB&&big("Budget − EOS",tot.nEac?tot.eacVar:null,tot.nEac?"budget "+conFmt(tot.theoEac)+" − EOS "+conFmt(tot.eac)+(tot.nRtsMissing?" · ⚠ "+tot.nRtsMissing+" WBS without RTS real":""):"",CON_BG_BUD)}
+      {showD&&big("Drawings − EOS",tot.eacVarDwg,tot.eacVarDwg!==null?"drawings "+conFmt(tot.dwgEac)+" − EOS "+conFmt(tot.eacDwg)+" (WBS with drawings)":"no drawings quantities",CON_BG_DWG)}
+      {showD&&showB&&big("Budget − drawings",tot.dwgAll>CON_EPS?tot.theoAll-tot.dwgAll:null,"negative = the drawings need more than the budget")}
+    </div>
+    {tot.nNoPct>0&&<div style={{fontSize:12,color:"#ef6c00",marginBottom:8}}>⚠ {tot.nNoPct} WBS have no progress % at this cut-off ({conFmt(tot.theoNoPct)} {CON_UNIT} budget, {conFmt(tot.realNoPct)} {CON_UNIT} poured): they are left out of the gain / loss. <button className="btn btn-sm" onClick={function(){onGo("cutoff");}}>Type the %</button></div>}
+    <div className="card-title" style={{fontSize:14,display:"flex",alignItems:"center",gap:10}}>WBS from the worst loss <span style={{fontSize:12,fontWeight:400,color:"#888"}}>— sorted on the {basis==="dwg"?"drawings":"budget"} · {ranked.length} WBS with a variance</span>
+      <span style={{flex:1}}/>{ranked.length>15&&<button className="btn btn-sm" onClick={function(){setAll(!all);}}>{all?"Show the 15 first":"Show all "+ranked.length}</button>}</div>
+    {!ranked.length?<div style={{fontSize:12,color:"#888",marginBottom:14}}>No variance at this cut-off{basis==="dwg"?" against the drawings (type drawings quantities in the WBS tab)":""}.</div>:
+    <div style={{overflowX:"auto",marginBottom:14}}><table className="tbl" style={{fontSize:12}}>
+      <thead><tr><th>WBS</th><th>Zone</th><th style={R}>Progress</th><th style={R}>Poured at cut-off</th>
+        {showB&&<><th style={R}>Budget</th><th style={R}>Budget unlocked</th><th>Gain (+) / loss (−) vs budget</th></>}
+        {showD&&<><th style={R}>Drawings</th><th style={R}>Drawings unlocked</th><th>Gain (+) / loss (−) vs drawings</th></>}
+        <th>Explanation</th></tr></thead>
+      <tbody>{shown.map(function(r){var ln=conCutoffLine(cur,r.wbs.id)||{};
+        return <tr key={r.wbs.id}><td><b>{r.wbs.code}</b> {r.wbs.name}</td><td>{r.wbs.zone}</td><td style={R}>{r.hasPct?r.pct.toFixed(0)+"%":"—"}</td><td style={R}>{conFmt(r.real)}</td>
+          {showB&&<><td style={R}>{conFmt(r.theo)}</td><td style={R}>{r.hasPct?conFmt(r.earned):"—"}</td><td><ConVarBar v={r.variance} max={maxV} pct={r.varPct}/></td></>}
+          {showD&&<><td style={R}>{r.hasDwg?conFmt(r.dwg):"—"}</td><td style={R}>{r.varDwg!==null?conFmt(r.earnedDwg):"—"}</td><td><ConVarBar v={r.varDwg} max={maxV} pct={r.varDwgPct}/></td></>}
+          <td style={{fontSize:11.5,color:"#555",maxWidth:260,whiteSpace:"pre-wrap"}}>{ln.note||""}</td></tr>;})}</tbody></table></div>}
+    <div style={{display:"flex",gap:16,flexWrap:"wrap"}}>
+      {sumTable("Per zone",byZone)}
+      {sumTable("Per type",byType)}
+    </div>
+    {hist.length>0&&<>
+      <div className="card-title" style={{fontSize:14}}>Per cut-off</div>
+      <div style={{overflowX:"auto",marginBottom:14}}><table className="tbl" style={{fontSize:12}}>
+        <thead><tr><th>Cut-off</th><th style={R}>Progress</th><th style={R}>Poured at cut-off</th>
+          {showB&&<><th style={R}>Budget unlocked</th><th>vs budget</th><th style={R}>Budget − EOS</th></>}
+          {showD&&<><th style={R}>Drawings unlocked</th><th>vs drawings</th><th style={R}>Drawings − EOS</th></>}
+          <th style={R}>WBS without %</th></tr></thead>
+        <tbody>{hist.map(function(x){var t=x.t,c=x.c;
+          return <tr key={c.id} style={{background:c.id===cur.id?"var(--gold-soft)":undefined,cursor:"pointer"}} onClick={function(){setCurId(c.id);}} title="Analyse this cut-off">
+            <td><b>{fmtDate(c.date)}</b>{c.label?" — "+c.label:""}{c.closed?" 🔒":""}</td>
+            <td style={R}>{t.theoAll>0?(t.earned/t.theoAll*100).toFixed(1)+"%":"—"}</td><td style={R}>{conFmt(t.realAll)}</td>
+            {showB&&<><td style={R}>{conFmt(t.earned)}</td><td><ConVarBar v={t.variance} max={hMax} pct={t.varPct}/></td>
+              <td style={Object.assign({fontWeight:600,color:conLossCol(t.eacVar)},R)}>{t.eacVar===null?"—":(t.eacVar>0?"+":"")+conFmt(t.eacVar)}{t.nRtsMissing?" ⚠":""}</td></>}
+            {showD&&<><td style={R}>{t.nDwg?conFmt(t.earnedDwg):"—"}</td><td>{t.nDwg?<ConVarBar v={t.varDwg} max={hMax} pct={t.varDwgPct}/>:<span style={{color:"#bbb"}}>—</span>}</td>
+              <td style={Object.assign({fontWeight:600,color:conLossCol(t.eacVarDwg)},R)}>{t.eacVarDwg===null?"—":(t.eacVarDwg>0?"+":"")+conFmt(t.eacVarDwg)}</td></>}
+            <td style={Object.assign({color:t.nNoPct?"#ef6c00":"#888"},R)}>{t.nNoPct?t.nNoPct+" ("+conFmt(t.realNoPct)+" poured)":"—"}</td></tr>;})}</tbody></table></div>
+    </>}
+    <div style={{fontSize:11,color:"#888"}}>Every variance = reference − real: a loss is negative (red), a gain positive (green). Vs budget = budget × progress % − poured at the cut-off; vs drawings = drawings × the same % − poured, on the WBS with drawings quantities. Budget / Drawings − EOS = what the WBS should cost against what they will cost (poured + RTS real typed at the cut-off). Closed cut-offs show their frozen figures. The progress %, the RTS real and the explanations are typed in the Cut-off tab.</div>
+  </div>;
+}
+
 // ---------------------------------------------------------------- pours (real)
 // Poured per supplier and per type (all pours, or the WBS filtered), folded by default (pp_con_supopen).
 function ConSupplierSummary({types,wbs,pours,wbsId}){
@@ -2211,6 +2320,10 @@ function ConCutoff({types,wbs,pours,cutoffs,saveCutoffs,zones,edit,schedIx}){
   const [zone,setZone]=useState("");
   const [q,setQ]=useState("");
   const [creating,setCreating]=useState(false);
+  // What is shown (Budget / Drawings / Both) can always be switched, even on a closed cut-off:
+  // a view only, kept on this browser per cut-off. The basis stored with an open cut-off
+  // (c.rtsBasis, RTS theo. and "Fill RTS real") changes only while it is open.
+  const [viewB,setViewB]=useState(function(){try{return JSON.parse(localStorage.getItem("pp_con_cutview")||"{}")||{};}catch(e){return {};}});
   var cur=cutoffs.find(function(c){return c.id===curId;})||sorted[0]||null;
   var isAdmin=isAppAdmin(window._currentUser&&window._currentUser.name);
   if(!types.length||!wbs.length)return <div className="empty"><div className="empty-ico">💰</div><div className="empty-txt">Create the types and the WBS first.</div></div>;
@@ -2285,14 +2398,19 @@ function ConCutoff({types,wbs,pours,cutoffs,saveCutoffs,zones,edit,schedIx}){
     setLine(r.wbs.id,{rts:Object.keys(rts).length?rts:undefined});
   }
   // RTS basis of this cut-off (Budget / Drawings), shared by everyone and kept with the cut-off.
-  var basis=conRtsBasis(cur);
-  function setBasis(b){if(ro||b===basis)return;setCur({rtsBasis:b});}
+  var stored=conRtsBasis(cur);
+  var basis=cur.closed||!edit?(viewB[cur.id]||stored):stored;
+  function setBasis(b){
+    if(b===basis)return;
+    if(cur.closed||!edit){var o=Object.assign({},viewB);o[cur.id]=b;setViewB(o);try{localStorage.setItem("pp_con_cutview",JSON.stringify(o));}catch(e){}return;}
+    setCur({rtsBasis:b});
+  }
   var showB=basis!=="dwg",showD=basis!=="budget";
   // "Fill RTS real": every WBS with a progress % (whole cut-off, every type, whatever the filters)
   // gets RTS real = RTS theo. on the current basis, in one write; any cell can be changed after.
   function fillRts(from){
     if(ro)return;
-    from=from||(basis==="dwg"?"dwg":"budget");
+    from=from||(stored==="dwg"?"dwg":"budget");
     var all=conCutoffRows(cur,wbs,pours,allIds).filter(function(r){return r.hasPct;});
     if(!all.length){safeAlert("Type the progress % of the WBS first: the RTS is worked out from it.");return;}
     var nTyped=all.filter(function(r){return r.adjusted;}).length;
@@ -2359,17 +2477,17 @@ function ConCutoff({types,wbs,pours,cutoffs,saveCutoffs,zones,edit,schedIx}){
       <ConZoneSelect zones={[...new Set((zones||[]).concat(wbsZones))]} value={zone} onChange={setZone} all/>
       <input type="text" placeholder="Search WBS…" value={q} onChange={function(e){setQ(e.target.value);}} style={{width:"auto",minWidth:150}}/>
       <div style={{flex:1}}/>
-      <span style={{display:"inline-flex",alignItems:"center",gap:4}} title="Basis of the RTS theo.: the budget (budget − earned) or the drawings (drawings − drawings × progress %). Kept with the cut-off, for everyone.">
-        <span style={{fontSize:11,color:"#888",fontWeight:600}}>RTS on</span>
-        <button className={"fchip"+(basis==="budget"?" on":"")} disabled={ro} onClick={function(){setBasis("budget");}}>Budget</button>
-        <button className={"fchip"+(basis==="dwg"?" on":"")} disabled={ro} onClick={function(){setBasis("dwg");}}>Drawings</button>
-        <button className={"fchip"+(basis==="both"?" on":"")} disabled={ro} onClick={function(){setBasis("both");}} title="Both analyses side by side: blue = vs budget, salmon = vs drawings">Both</button>
+      <span style={{display:"inline-flex",alignItems:"center",gap:4}} title={cur.closed||!edit?"Show the analysis vs budget, vs drawings or both. Closed cut-off: a view only, the frozen figures do not change.":"Basis of the RTS theo.: the budget (budget − earned) or the drawings (drawings − drawings × progress %). Kept with the cut-off, for everyone; Both shows the two analyses side by side."}>
+        <span style={{fontSize:11,color:"#888",fontWeight:600}}>{cur.closed||!edit?"Show":"RTS on"}</span>
+        <button className={"fchip"+(basis==="budget"?" on":"")} onClick={function(){setBasis("budget");}}>Budget</button>
+        <button className={"fchip"+(basis==="dwg"?" on":"")} onClick={function(){setBasis("dwg");}}>Drawings</button>
+        <button className={"fchip"+(basis==="both"?" on":"")} onClick={function(){setBasis("both");}} title="Both analyses side by side: blue = vs budget, salmon = vs drawings">Both</button>
       </span>
       {!ro&&basis!=="both"&&<button className="btn btn-sm" onClick={function(){fillRts();}} title="Copy the RTS theo. (on the basis chosen) into the RTS real of every WBS with a progress %, then change the cells you want">⇩ Fill RTS real</button>}
       {!ro&&basis==="both"&&<><button className="btn btn-sm" style={{background:CON_BG_BUD}} onClick={function(){fillRts("budget");}} title="RTS real of every WBS with a % = RTS theo. on the budget">⇩ Fill RTS real from budget</button>
         <button className="btn btn-sm" style={{background:CON_BG_DWG}} onClick={function(){fillRts("dwg");}} title="RTS real of every WBS with a % = RTS theo. on the drawings">⇩ Fill RTS real from drawings</button></>}
       <button className="btn btn-sm" onClick={function(){conCutoffXlsx(cur,types,wbs,pours,gp);}}>⤓ Excel</button>
-      <button className="btn btn-sm" onClick={function(){conCutoffReport(cur,prev,rows,tot,prevTot,label,gp);}}>Report</button>
+      <button className="btn btn-sm" onClick={function(){conCutoffReport(Object.assign({},cur,{rtsBasis:basis}),prev,rows,tot,prevTot,label,gp);}}>Report</button>
       {edit&&!cur.closed&&<button className="btn btn-sm" onClick={close} title="Freeze the progress and the remain to be spent of this cut-off">🔒 Close</button>}
       {cur.closed&&isAdmin&&!window._ppReadOnly&&<button className="btn btn-sm" onClick={reopen}>Reopen</button>}
       {edit&&invCanDelete()&&<button className="btn btn-sm" style={{color:"#b3302a"}} onClick={del}>Delete</button>}
