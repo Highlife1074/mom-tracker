@@ -495,8 +495,34 @@ function mpMenLeft(t,hyp,bRec){
   function men(h){return h===null||h===undefined||!months||!(hyp.hpm>0)?null:h/hyp.hpm/months;}
   var src=bLeft!==null?bLeft:pLeft;
   return {months:months,typed:!!hyp.months,hint:hint,from:from,end:end,bLeft:bLeft,pLeft:pLeft,menB:men(bLeft),menP:men(pLeft),
-    // the men left come from the budget left (budget − spent); without a budget, from the remaining planned
-    src:src,srcLbl:bLeft!==null?"budget left":"remaining planned",men:men(src)};
+    // remaining to spend = budget − spent; without a budget, the planned to spend
+    src:src,srcLbl:bLeft!==null?"remaining to spend":"planned to spend",men:men(src)};
+}
+// Save one hypothesis (k = days / hpd / months / rate); empty = back to the default / automatic value.
+function mpSaveHyp(meta,saveMeta,k,v){
+  if(blockIfReadOnly())return;
+  var n=v===""||v===null||v===undefined?null:Number(String(v).replace(",","."));
+  if(n!==null&&!(n>0)){safeAlert("Type a number above 0, or leave it empty.");return;}
+  var cur=(meta||[]).find(function(m){return m&&m.kind==="mmHyp";});
+  var rec=Object.assign({id:"mmHyp",kind:"mmHyp"},cur||{},{by:window._currentUser?window._currentUser.name:"",at:new Date().toISOString()});
+  if(n===null)delete rec[k];else rec[k]=n;
+  saveMeta(cur?(meta||[]).map(function(m){return m===cur?rec:m;}):[rec].concat(meta||[]));
+}
+// The remaining months, always shown and editable: the typed figure, else the automatic one
+// (week after the cut-off → budget end) marked "auto"; ↺ goes back to the automatic one.
+function MpMonthsField({ml,hyp,meta,saveMeta,can,w}){
+  var ro=!can||window._ppReadOnly,val=ml.months?Math.round(ml.months*10)/10:null;
+  if(ro)return <b>{val===null?"—":invFmt(val,1)} months</b>;
+  return <span style={{display:"inline-flex",alignItems:"center",gap:4,whiteSpace:"nowrap"}}>
+    <input type="text" inputMode="decimal" key={"m"+String(hyp.months)+String(val)} defaultValue={val===null?"":String(val)} placeholder="months"
+      title={"Remaining months: type the period over which the remaining hours are spent"+(ml.hint?" (automatic: "+fmtDate(ml.from)+" → "+fmtDate(ml.end)+" ≈ "+invFmt(ml.hint,1)+")":"")}
+      style={{width:w||58,textAlign:"right",padding:"2px 6px",fontWeight:700,background:hyp.months?"#fff":"#f3f1ec"}}
+      onBlur={function(e){var v=e.target.value.trim();var same=v===(val===null?"":String(val));if(!same)mpSaveHyp(meta,saveMeta,"months",v);}}
+      onKeyDown={function(e){if(e.key==="Enter")e.target.blur();}}/>
+    <span style={{fontSize:11,color:"#666"}}>months</span>
+    {hyp.months?<button type="button" className="btn btn-sm" style={{padding:"0 6px"}} title="Back to the automatic period (week after the cut-off → budget end)" onClick={function(){mpSaveHyp(meta,saveMeta,"months",null);}}>↺ auto</button>
+      :<span style={{fontSize:10,color:"#999"}}>auto</span>}
+  </span>;
 }
 // A tile in hours with its man-months underneath.
 function MpBig(p){
@@ -508,15 +534,7 @@ function MpManMonths({t,hyp,rate,bRec,meta,saveMeta,can}){
   const [open,setOpen]=useState(function(){try{return localStorage.getItem("pp_mp_mmopen")!=="0";}catch(e){return true;}});
   function toggle(){var v=!open;setOpen(v);try{localStorage.setItem("pp_mp_mmopen",v?"1":"0");}catch(e){}}
   var r8=rate||hyp.rate||0,ro=!can||window._ppReadOnly;
-  function save(k,v){
-    if(blockIfReadOnly())return;
-    var n=v===""||v===null?null:Number(String(v).replace(",","."));
-    if(n!==null&&!(n>0)){safeAlert("Type a number above 0, or leave it empty.");return;}
-    var cur=(meta||[]).find(function(m){return m&&m.kind==="mmHyp";});
-    var rec=Object.assign({id:"mmHyp",kind:"mmHyp"},cur||{},{by:window._currentUser?window._currentUser.name:"",at:new Date().toISOString()});
-    if(n===null)delete rec[k];else rec[k]=n;
-    saveMeta(cur?(meta||[]).map(function(m){return m===cur?rec:m;}):[rec].concat(meta||[]));
-  }
+  function save(k,v){mpSaveHyp(meta,saveMeta,k,v);}
   function inp(k,val,ph,w,title){return ro?<b>{val===null||val===undefined?"—":invFmt(val,2)}</b>
     :<input type="text" inputMode="decimal" defaultValue={val===null||val===undefined?"":String(val)} placeholder={ph} key={k+String(val)} title={title}
       style={{width:w||70,textAlign:"right",padding:"3px 6px"}} onBlur={function(e){var v=e.target.value.trim();if(v!==(val===null||val===undefined?"":String(val)))save(k,v);}}
@@ -524,18 +542,19 @@ function MpManMonths({t,hyp,rate,bRec,meta,saveMeta,can}){
   var ml=mpMenLeft(t,hyp,bRec),monthsHint=ml.hint;
   // [label, hours, note, men over the remaining period?, highlight]
   var lines=[
-    ["Budget left (budget − spent)",t.hasBgt?t.bgt-t.real:null,"budget − spent to date — the men left come from here",true,t.hasBgt],
-    ["⏳ Remaining to spend (planned)",t.remaining,t.hasBgt?"planned after the cut-off, for comparison":"planned after the cut-off — no budget: the men left come from here",true,!t.hasBgt],
+    ["⏳ Remaining to spend",t.hasBgt?t.bgt-t.real:null,"budget − spent to date — the men left come from here",true,t.hasBgt],
+    ["📋 Planned to spend",t.remaining,t.hasBgt?"plan after the cut-off, for comparison":"plan after the cut-off — no budget: the men left come from here",true,!t.hasBgt],
     ["Spent to date",t.real,t.cutoff?"real hours up to W"+mpIsoWeek(t.cutoff):"no real hours yet"],
-    ["Forecast at completion",t.eac,"spent + remaining to spend"],
+    ["Forecast at completion",t.eac,"spent + planned to spend"],
     ["Budget",t.hasBgt?t.bgt:null,"budget hours, whole duration"]];
   var R={textAlign:"right",fontFamily:"var(--font-mono)"};
   return <div className="card" style={{marginBottom:14}}>
     <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
       <button type="button" onClick={toggle} style={{background:"none",border:"none",cursor:"pointer",fontWeight:700,fontSize:14,padding:0,fontFamily:"inherit"}}>{open?"▾":"▸"} 👷 Man-months</button>
-      <span style={{fontSize:12.5,color:"#555"}}>{ml.bLeft!==null?"Budget left":"Remaining planned"} <b>{invFmt(ml.src,0)} h</b> = <b>{invFmt(mpMM(ml.src,hyp),1)} man-months</b>
-        {ml.months?<> ÷ {invFmt(ml.months,1)} months = <b style={{fontSize:15,color:"var(--brand-ink,#173b63)"}}>{invFmt(ml.men,1)} men left</b></>:<span style={{color:"#b35c00"}}> · type the remaining months</span>}
-        <span style={{color:"#999"}}> · 1 man-month = {invFmt(hyp.days,1)} d × {invFmt(hyp.hpd,1)} h = {invFmt(hyp.hpm,0)} h</span></span>
+      <span style={{fontSize:12.5,color:"#555",display:"inline-flex",alignItems:"center",gap:6,flexWrap:"wrap"}}>{ml.bLeft!==null?"Remaining to spend":"Planned to spend"} <b>{invFmt(ml.src,0)} h</b> = <b>{invFmt(mpMM(ml.src,hyp),1)} man-months left</b> ÷
+        <MpMonthsField ml={ml} hyp={hyp} meta={meta} saveMeta={saveMeta} can={can}/>
+        {ml.months?<>= <b style={{fontSize:15,color:"var(--brand-ink,#173b63)"}}>{invFmt(ml.men,1)} men on average</b></>:<span style={{color:"#b35c00"}}>type the remaining months</span>}
+        <span style={{color:"#999"}}>· 1 man-month = {invFmt(hyp.days,1)} d × {invFmt(hyp.hpd,1)} h = {invFmt(hyp.hpm,0)} h</span></span>
     </div>
     {open&&<div style={{display:"flex",gap:16,flexWrap:"wrap",marginTop:10,alignItems:"flex-start"}}>
       <table className="tbl" style={{fontSize:12.5,width:"auto"}}>
@@ -547,11 +566,11 @@ function MpManMonths({t,hyp,rate,bRec,meta,saveMeta,can}){
           <tr><td>Unit rate (€/h){rate?<div style={{fontSize:10,color:"#888"}}>from the budget</div>:null}</td>
             <td style={R}>{rate?<b>{invFmt(rate,2)}</b>:inp("rate",hyp.rate,"€/h",70,"Used only when the budget has no hourly rate")}</td></tr>
           <tr style={{background:"#f7f6f2"}}><td>= Rate per man-month</td><td style={Object.assign({fontWeight:700},R)}>{r8?invFmt(r8*hyp.hpm,0)+" €":"—"}</td></tr>
-          <tr><td>Remaining months{monthsHint?<div style={{fontSize:10,color:"#888"}}>{fmtDate(ml.from)} → {fmtDate(ml.end)} ≈ {invFmt(monthsHint,1)}{hyp.months?"":" (used)"}</div>:null}</td><td style={R}>{inp("months",hyp.months,monthsHint?invFmt(monthsHint,1):"months")}</td></tr>
+          <tr><td>Remaining months{monthsHint?<div style={{fontSize:10,color:"#888"}}>auto: {fmtDate(ml.from)} → {fmtDate(ml.end)} ≈ {invFmt(monthsHint,1)}</div>:null}</td><td style={R}><MpMonthsField ml={ml} hyp={hyp} meta={meta} saveMeta={saveMeta} can={can} w={54}/></td></tr>
         </tbody></table>
       <table className="tbl" style={{fontSize:12.5,width:"auto",flex:"1 1 480px"}}>
         <thead><tr><th/><th style={{textAlign:"right"}}>Hours</th><th style={{textAlign:"right"}}>Man-months</th>
-          <th style={{textAlign:"right"}} title="Man-months ÷ remaining months">Men left{ml.months?<div style={{fontSize:9,fontWeight:400}}>over {invFmt(ml.months,1)} months</div>:null}</th>
+          <th style={{textAlign:"right"}} title="Man-months ÷ remaining months">Average men{ml.months?<div style={{fontSize:9,fontWeight:400}}>over {invFmt(ml.months,1)} months</div>:null}</th>
           <th style={{textAlign:"right"}}>€</th></tr></thead>
         <tbody>{lines.map(function(l){var h=l[1],mm=mpMM(h,hyp);
           return <tr key={l[0]} style={l[4]?{background:"var(--gold-soft)",fontWeight:700}:undefined}><td>{l[0]}<div style={{fontSize:10,fontWeight:400,color:"#888"}}>{l[2]}</div></td>
@@ -629,17 +648,20 @@ function MpOverview({M,M0,filtered,fWbs,knownActs,onOpenWeek,onAlignPlan,bRec,me
       <MpBig hyp={hyp} label="Planned · whole duration" value={t.budget} unit="h" colour={MP_COL_BUDGET} sub={t.planStart?fmtDate(t.planStart)+" → "+fmtDate(addCalDays(t.planEnd,6))+" · "+t.planWeeks+" weeks":""}/>
       <MpBig hyp={hyp} label="Planned to date" value={t.cutoff?t.budgetToDate:null} unit="h" colour={MP_COL_BUDGET} sub={t.cutoff?"to W"+mpIsoWeek(t.cutoff):"no real hours yet"}/>
       <MpBig hyp={hyp} label="Spent to date" value={t.real} unit="h" colour={MP_COL_REAL} sub={rate&&t.real?eur(t.real)+" at "+invFmt(rate,2)+" €/h":""}/>
-      {/* Remaining to spend = remaining planned: the plan after the cut-off, put forward */}
-      <div style={{flex:"1 1 200px",display:"flex"}}><MpBig hyp={hyp} label="⏳ Remaining to spend (planned)" value={t.remaining} unit="h" colour={MP_COL_BUDGET} bg="var(--gold-soft)"
-        sub={(t.cutoff?"planned after W"+mpIsoWeek(t.cutoff):"whole plan, no real hours yet")+(rate?" · "+eur(t.remaining):"")
-          +(hasB?" · budget left "+invFmt(t.bgt-(t.cutoff?t.bgtToDate:0),0)+" h ("+mpSigned(t.bgt-(t.cutoff?t.bgtToDate:0)-t.remaining)+" h vs remaining planned)":"")}/></div>
-      {/* Men left = budget left (budget − spent) ÷ hours per man-month ÷ remaining months */}
-      {(function(){var ml=mpMenLeft(t,hyp,bRec);
-        return <div style={{flex:"1 1 200px",display:"flex"}}><InvBig label="👷 Men left" value={ml.men} unit="men" colour="var(--brand-ink,#173b63)" bg="var(--gold-soft)"
-          sub={ml.months?ml.srcLbl+" "+invFmt(ml.src,0)+" h = "+invFmt(mpMM(ml.src,hyp),1)+" man-months ÷ "+invFmt(ml.months,1)+" months"+(ml.typed?"":" (to "+fmtDate(ml.end)+")")+(ml.bLeft!==null&&ml.menP!==null?" · planned "+invFmt(ml.menP,1)+" men":""):"type the remaining months in 👷 Man-months"}/></div>;})()}
+      {/* Remaining to spend = budget − spent (no budget: the plan after the cut-off); planned to spend = plan after the cut-off */}
+      {(function(){var ml=mpMenLeft(t,hyp,bRec),rts=hasB?t.bgt-t.real:t.remaining;
+        return <>
+          <div style={{flex:"1 1 200px",display:"flex"}}><MpBig hyp={hyp} label="⏳ Remaining to spend" value={rts} unit="h" colour={MP_COL_BGT} bg="var(--gold-soft)"
+            sub={(hasB?"budget − spent to date":"no budget: planned to spend")+(rate?" · "+eur(rts):"")}/></div>
+          <MpBig hyp={hyp} label="📋 Planned to spend" value={t.remaining} unit="h" colour={MP_COL_BUDGET}
+            sub={(t.cutoff?"plan after W"+mpIsoWeek(t.cutoff):"whole plan")+(hasB?" · "+mpSigned(rts-t.remaining)+" h vs remaining to spend":"")}/>
+          <div style={{flex:"1 1 220px",display:"flex"}}><InvBig label="👷 Average men left" value={ml.men} unit="men" colour="var(--brand-ink,#173b63)" bg="var(--gold-soft)"
+            sub={<>{invFmt(mpMM(ml.src,hyp),1)} man-months left ÷ <MpMonthsField ml={ml} hyp={hyp} meta={meta} saveMeta={saveMeta} can={can||isAdmin} w={48}/>
+              {ml.bLeft!==null&&ml.menP!==null?<div>planned: {invFmt(ml.menP,1)} men</div>:null}</>}/></div>
+        </>;})()}
       {hasB&&<MpBig hyp={hyp} label="Variance vs budget" value={t.bgtDiff} unit="h" colour={t.bgtDiff===null?null:mpVarCol(t.bgtPct)} sub={t.bgtPct===null?"budget − spent to date":(t.bgtPct>0?"+":"")+t.bgtPct+" % · "+(rate?eur(t.bgtDiff)+" · ":"")+(t.bgtDiff<0?"overspent":t.bgtDiff>0?"under budget":"on budget")}/>}
       <MpBig hyp={hyp} label="Variance vs planned" value={t.diff} unit="h" colour={t.diff===null?null:mpVarCol(t.pct)} sub={t.pct===null?"planned − spent to date":(t.pct>0?"+":"")+t.pct+" % · "+(t.diff<0?"above plan":t.diff>0?"below plan":"on plan")}/>
-      <MpBig hyp={hyp} label="Forecast at completion" value={t.eac} unit="h" colour={(hasB?t.eacBgtDiff:t.eacDiff)<0?"#b3302a":"#1e6b3a"} sub={"spent + remaining planned · "+(hasB?mpSigned(t.eacBgtDiff)+" h vs budget"+(rate?" ("+eur(t.eacBgtDiff)+")":""):mpSigned(t.eacDiff)+" h vs planned")}/>
+      <MpBig hyp={hyp} label="Forecast at completion" value={t.eac} unit="h" colour={(hasB?t.eacBgtDiff:t.eacDiff)<0?"#b3302a":"#1e6b3a"} sub={"spent + planned to spend · "+(hasB?mpSigned(t.eacBgtDiff)+" h vs budget"+(rate?" ("+eur(t.eacBgtDiff)+")":""):mpSigned(t.eacDiff)+" h vs planned")}/>
       <InvBig label="Peak workers" value={t.peak} sub={t.peakWeek?"W"+mpIsoWeek(t.peakWeek)+" · "+fmtDate(t.peakWeek):""}/>
     </div>
     {!filtered&&(bRec||isAdmin)&&<div className="card" style={{marginBottom:14}}>
@@ -879,7 +901,8 @@ function mpOpenReport(M,bRec,notes,filterLabel,bWbs,hyp){
     ["Spent to date",h(t.real)+" h",eur(t.real)]);
   if(hasB)kpi.push(["Variance vs budget",sg(t.bgtDiff)+" h",(t.bgtPct!==null?(t.bgtPct>0?"+":"")+t.bgtPct+" % · ":"")+eur(t.bgtDiff)]);
   kpi.push(["Variance vs planned",sg(t.diff)+" h",t.pct!==null?(t.pct>0?"+":"")+t.pct+" %":""],
-    ["Remaining to spend (planned)",h(t.remaining)+" h",t.cutoff?"planned after W"+mpIsoWeek(t.cutoff):"whole plan"],
+    ["Remaining to spend",h(hasB?t.bgt-t.real:t.remaining)+" h",hasB?"budget − spent to date":"no budget: planned to spend"],
+    ["Planned to spend",h(t.remaining)+" h",t.cutoff?"plan after W"+mpIsoWeek(t.cutoff):"whole plan"],
     ["Forecast at completion",h(t.eac)+" h",hasB?sg(t.eacBgtDiff)+" h vs budget":sg(t.eacDiff)+" h vs planned"]);
   var html='<style>.mp h1{font-size:20px;margin:0 0 2px}.mp h2{font-size:14px;margin:18px 0 6px;border-bottom:2px solid #14171c;padding-bottom:3px}'+
     '.mp .sub{color:#666;font-size:11.5px;margin-bottom:10px}.mp table{border-collapse:collapse;width:100%;font-size:10.5px}'+
@@ -894,9 +917,9 @@ function mpOpenReport(M,bRec,notes,filterLabel,bWbs,hyp){
   html+='<div class="kpis">'+kpi.map(function(k){return '<div class="k"><span>'+esc(k[0])+'</span><b>'+k[1]+'</b><i>'+esc(k[2])+'</i></div>';}).join("")+'</div>';
   // man-months: the hypotheses and the main figures converted
   if(hyp&&hyp.hpm>0){
-    var r8=rate||hyp.rate||0,ml=mpMenLeft(t,hyp,bRec),mmL=[["Budget left (budget − spent)",hasB?t.bgt-t.real:null,1],["Remaining to spend (planned)",t.remaining,1],["Spent to date",t.real],["Forecast at completion",t.eac],["Budget",hasB?t.bgt:null]];
-    html+='<h2>Man-months</h2><div class="sub">1 man-month = '+invFmt(hyp.days,1)+' days × '+invFmt(hyp.hpd,1)+' h = '+invFmt(hyp.hpm,0)+' h'+(r8?' · '+invFmt(r8,2)+' €/h = '+invFmt(r8*hyp.hpm,0)+' € per man-month':'')+(ml.months?' · <b>'+invFmt(ml.men,1)+' men left</b> ('+ml.srcLbl+') over the remaining '+invFmt(ml.months,1)+' months':'')+'</div>'
-      +'<table><thead><tr><th style="text-align:left"></th><th>Hours</th><th>Man-months</th><th>Men left</th><th>€</th></tr></thead><tbody>'
+    var r8=rate||hyp.rate||0,ml=mpMenLeft(t,hyp,bRec),mmL=[["Remaining to spend (budget − spent)",hasB?t.bgt-t.real:null,1],["Planned to spend",t.remaining,1],["Spent to date",t.real],["Forecast at completion",t.eac],["Budget",hasB?t.bgt:null]];
+    html+='<h2>Man-months</h2><div class="sub">1 man-month = '+invFmt(hyp.days,1)+' days × '+invFmt(hyp.hpd,1)+' h = '+invFmt(hyp.hpm,0)+' h'+(r8?' · '+invFmt(r8,2)+' €/h = '+invFmt(r8*hyp.hpm,0)+' € per man-month':'')+(ml.months?' · <b>'+invFmt(ml.men,1)+' men on average</b> ('+ml.srcLbl+') over the remaining '+invFmt(ml.months,1)+' months':'')+'</div>'
+      +'<table><thead><tr><th style="text-align:left"></th><th>Hours</th><th>Man-months</th><th>Average men</th><th>€</th></tr></thead><tbody>'
       +mmL.map(function(l){var v=l[1],mm=mpMM(v,hyp);return '<tr><td style="text-align:left">'+esc(l[0])+'</td><td>'+(v===null?"—":h(v))+'</td><td><b>'+(mm===null?"—":invFmt(mm,1))+'</b></td><td>'+(!l[2]||mm===null||!ml.months?"—":invFmt(mm/ml.months,1))+'</td><td>'+(v===null||!r8?"—":invFmt(v*r8,0))+'</td></tr>';}).join("")+'</tbody></table>';
   }
   var bl=mpBudgetLines(bRec);
@@ -1190,7 +1213,7 @@ function MpMonths({M}){
             <td data-l="Planned to date" style={{textAlign:"right",fontFamily:"var(--font-mono)"}}>{t.cutoff?invFmt(t.budgetToDate,0):"—"}</td>
             <td data-l="Real" style={{textAlign:"right",fontFamily:"var(--font-mono)",fontWeight:800,color:MP_COL_REAL}}>{invFmt(t.real,0)}</td>
             <td data-l="Variance" style={{textAlign:"right",fontFamily:"var(--font-mono)",fontWeight:800,color:mpVarCol(t.pct)}}>{t.diff===null?"—":mpSigned(t.diff)}{t.pct!==null?<span style={{fontSize:10,marginLeft:4}}>{(t.pct>0?"+":"")+t.pct}%</span>:null}</td>
-            <td data-l="Forecast" colSpan={hasB?4:3} style={{fontSize:11.5,color:"#555"}}>Remaining to spend (planned) <b>{invFmt(t.remaining,0)} h</b> · forecast at completion <b style={{color:(hasB?t.eacBgtDiff:t.eacDiff)<0?"#b3302a":"#1e6b3a"}}>{invFmt(t.eac,0)} h ({hasB?mpSigned(t.eacBgtDiff)+" vs budget":mpSigned(t.eacDiff)+" vs planned"})</b></td>
+            <td data-l="Forecast" colSpan={hasB?4:3} style={{fontSize:11.5,color:"#555"}}>Planned to spend <b>{invFmt(t.remaining,0)} h</b> · forecast at completion <b style={{color:(hasB?t.eacBgtDiff:t.eacDiff)<0?"#b3302a":"#1e6b3a"}}>{invFmt(t.eac,0)} h ({hasB?mpSigned(t.eacBgtDiff)+" vs budget":mpSigned(t.eacDiff)+" vs planned"})</b></td>
           </tr>
         </tbody>
       </table>
