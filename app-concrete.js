@@ -30,7 +30,7 @@
 // _invHas, invCanDelete, _invUpsert, _invRemove (app-inventory).
 // ===========================================================================
 
-var CON_VERSION="2026-11-29-d";
+var CON_VERSION="2026-11-29-e";
 var CON_UNIT="m³";
 var CON_DEFAULT_TYPES=["C15 blinding","C30/37","C40/50","C50/60","C60/75"];
 var CON_WARN_PCT=3;            // a variance above this % of the theoretical is flagged
@@ -479,6 +479,9 @@ function ConOverview({types,saveTypes,wbs,rawWbs,saveWbs,edit,pours,savePours,re
   const [byWeek,setByWeek]=useState(function(){try{return localStorage.getItem("pp_con_period")==="week";}catch(e){return false;}});
   function setPeriod(w){setByWeek(w);try{localStorage.setItem("pp_con_period",w?"week":"month");}catch(e){}}
   const [pastReal,setPastReal]=useState(function(){try{return localStorage.getItem("pp_con_pastreal")==="1";}catch(e){return false;}});
+  // Budget / Drawings / Both of the cut-off tables (shared with the Analysis tab)
+  const [dashBasis,setDashBasisS]=useState(function(){try{var v=localStorage.getItem("pp_con_anbasis");return v==="dwg"||v==="both"?v:"budget";}catch(e){return "budget";}});
+  function setDashBasis(v){setDashBasisS(v);try{localStorage.setItem("pp_con_anbasis",v);}catch(e){}}
   function togglePastReal(){var v=!pastReal;setPastReal(v);try{localStorage.setItem("pp_con_pastreal",v?"1":"0");}catch(e){}}
   if(!wbs.length)return <div className="empty"><div className="empty-ico">🧱</div>
     <div className="empty-txt">{types.length?"No WBS yet. Start with the works done to date as one WBS, then add the WBS still to come.":"Start with the concrete types (grades), then the WBS."}</div>
@@ -552,7 +555,26 @@ function ConOverview({types,saveTypes,wbs,rawWbs,saveWbs,edit,pours,savePours,re
       <ConCurve s={s} refs={[{v:theoShown,label:"total budget",col:CON_COL_PLAN},{v:dwgShown,label:"total drawings",col:"#8a3a1c"}]} earned={ep}/>
     </>:<div style={{fontSize:12,color:"#888",marginBottom:12}}>No curve yet: give the WBS a start and a finish date, or enter pours.</div>}
 
-    {ep.length>0&&<div style={{margin:"4px 0 12px"}}><button className="btn btn-sm" onClick={function(){onGo("analysis");}} title="Gain / loss vs budget and vs drawings per WBS, zone, type and cut-off">📉 See the variances (Analysis)</button></div>}
+    {ep.length>0&&(function(){
+      // Per cut-off, then per concrete type at the last cut-off: the standard columns, same filters as above.
+      var sets=dashBasis==="both"?["b","d"]:[dashBasis==="dwg"?"d":"b"];
+      var lr=conCutoffRows(last.cutoff,list,pours,typeIds);
+      var perType=conSortTypes(types).filter(function(t){return typeIds.indexOf(t.id)>=0;}).map(function(t){
+        return{key:t.id,label:<b>{t.name}</b>,sub:conIsLean(t)?"lean concrete":"",rows:conCutoffRows(last.cutoff,list,pours,[t.id])};
+      }).filter(function(x){return x.rows.some(function(r){return r.theo>CON_EPS||r.real>CON_EPS||r.dwg>CON_EPS;});});
+      if(perType.length>1)perType.push({key:"_tot",label:"Total",rows:lr,bold:true});
+      return <div style={{marginTop:6}}>
+        <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:6,flexWrap:"wrap"}}>
+          <span style={{fontSize:11,color:"#888",fontWeight:600}}>Show</span>
+          {[["budget","Budget vs real"],["dwg","Drawings vs real"],["both","Both"]].map(function(o){return <button key={o[0]} className={"fchip"+(dashBasis===o[0]?" on":"")} onClick={function(){setDashBasis(o[0]);}}>{o[1]}</button>;})}
+          <span style={{flex:1}}/>
+          <button className="btn btn-sm" onClick={function(){onGo("analysis");}} title="Per WBS, zone, type and cut-off">📉 Analysis</button>
+        </div>
+        <ConStdTable title="Loss / gain of concrete, per cut-off" note="— progress typed by hand" first="Cut-off" sets={sets}
+          items={ep.slice().reverse().map(function(p){return{key:p.cutoff.id,label:<><b>{fmtDate(p.date)}</b>{p.label?" — "+p.label:""}{p.closed?" 🔒":""}</>,rows:conCutoffRows(p.cutoff,list,pours,typeIds)};})}/>
+        <ConStdTable title={"Per concrete type, at the cut-off of "+fmtDate(last.date)} first="Type" sets={sets} items={perType}/>
+      </div>;
+    })()}
 
     <div style={{fontSize:11,color:"#888"}}>Nothing here estimates progress. The loss or gain of concrete exists only at a cut-off: earned = budget × the progress % typed for each WBS, against the volume poured up to that date, on the WBS that have a %. {pastReal?"Planned = real for the past: up to today the planned is what was poured; what is left of each WBS's theoretical (theoretical − poured) is spread evenly from tomorrow, or its start if later, to its finish — on its finish for a complete WBS; an over-pour never raises the planned, which always adds up to the theoretical.":"Planned = theoretical spread evenly between each WBS's start and finish."} Poured = the pours.</div>
   </div>;
@@ -1558,6 +1580,30 @@ function ConPasteModal({types,wbs,saveTypes,onImport,onClose}){
 // Read only. Every variance = reference − real (loss < 0, red). At the cut-off chosen (default the
 // latest): the standard columns (CON_STD_COLS) as tiles, WBS ranked from the worst, per zone, per type,
 // and per cut-off. Budget / Drawings / Both = what is shown (localStorage pp_con_anbasis).
+// A table of the standard columns (CON_STD_COLS): one line per item, one block of 12 columns per
+// analysis in `sets` ("b" vs budget, "d" vs drawings). items: [{key, label, sub, rows, bold, hl, onClick}].
+function ConStdTable({title,note,first,items,sets,foot}){
+  if(!items.length)return null;
+  var R={textAlign:"right"};
+  var hb={b:"#d6e3f6",d:"#f9d6c8"},cb={b:"#f3f7fd",d:"#fef5f1"};
+  return <>
+    <div className="card-title" style={{fontSize:14}}>{title}{note&&<span style={{fontSize:12,fontWeight:400,color:"#888",marginLeft:6}}>{note}</span>}</div>
+    <div style={{overflowX:"auto",marginBottom:14}}><table className="tbl" style={{fontSize:12}}>
+      <thead>
+        <tr><th/>{sets.map(function(set){return <th key={set} colSpan={12} style={{textAlign:"center",background:hb[set],color:set==="d"?"#8a3a1c":"var(--brand-ink,#173b63)"}}>{set==="d"?"Analysis vs drawings":"Analysis vs budget"}</th>;})}</tr>
+        <tr><th>{first}</th>{sets.map(function(set){var lb=conStdLabels(set);
+          return CON_STD_COLS.map(function(c,i){return <th key={set+c[0]} style={Object.assign({background:hb[set]},R)} title={c[2]}>{lb[i]}</th>;});})}</tr></thead>
+      <tbody>{items.map(function(x){
+        return <tr key={x.key} onClick={x.onClick} style={{cursor:x.onClick?"pointer":undefined,fontWeight:x.bold?700:undefined,outline:x.hl?"2px solid var(--gold)":undefined}} title={x.onClick?x.tip||"":""}>
+          <td style={{whiteSpace:"nowrap"}}>{x.label}{x.sub&&<div style={{fontSize:10,fontWeight:400,color:"#888"}}>{x.sub}</div>}</td>
+          {sets.map(function(set){var s=conStdTot(x.rows,set);
+            return CON_STD_COLS.map(function(c){var k=c[0];
+              return <td key={set+k} style={Object.assign({background:x.bold?hb[set]:cb[set],fontWeight:conStdBold(k)||x.bold?700:undefined,color:conStdCol(s,k)||undefined,whiteSpace:"nowrap"},R)}>
+                {conStdTxt(s,k)}{k==="RR"&&!s.na&&s.nMiss?<div style={{fontSize:9.5,fontWeight:400,color:"#b35c00"}}>{s.nMiss} to type</div>:null}</td>;});})}</tr>;})}</tbody>
+    </table></div>
+    {foot}
+  </>;
+}
 function ConAnalysis({types,wbs,pours,cutoffs,zones,onGo}){
   cutoffs=cutoffs||[];
   var sorted=cutoffs.filter(function(c){return c.date&&isValidDate(c.date);}).slice().sort(function(a,b){return a.date<b.date?1:a.date>b.date?-1:0;});
@@ -1595,11 +1641,7 @@ function ConAnalysis({types,wbs,pours,cutoffs,zones,onGo}){
   var byType=typeId?[]:conSortTypes(types).map(function(t){return block(t.name,list,[t.id]);}).filter(function(x){return x.rows.some(function(r){return r.theo>CON_EPS||r.real>CON_EPS;});});
   function sumTable(title,items){
     if(items.length<2)return null;
-    return <>
-      <div className="card-title" style={{fontSize:14}}>{title}</div>
-      <div style={{overflowX:"auto",marginBottom:14}}><table className="tbl" style={{fontSize:12}}>
-        <thead>{groupHead(1,0)}<tr><th>{title.replace("Per ","")}</th>{heads()}</tr></thead>
-        <tbody>{items.map(function(x){return <tr key={x.label}><td><b>{x.label}</b></td>{cells(function(set){return conStdTot(x.rows,set);})}</tr>;})}</tbody></table></div></>;
+    return <ConStdTable title={title} first={title.replace("Per ","")} sets={sets} items={items.map(function(x){return{key:x.label,label:<b>{x.label}</b>,rows:x.rows};})}/>;
   }
   var hist=sorted.map(function(c){return{c:c,rows:conCutoffRows(c,list,pours,typeIds)};}).filter(function(x){return x.rows.some(function(r){return r.hasPct;});});
   var wbsZones=[...new Set(wbs.map(function(w){return w.zone;}).filter(Boolean))];
@@ -1631,15 +1673,8 @@ function ConAnalysis({types,wbs,pours,cutoffs,zones,onGo}){
           <td style={{fontSize:11.5,color:"#555",minWidth:200,maxWidth:300,whiteSpace:"pre-wrap"}}>{ln.note||""}</td></tr>;})}</tbody></table></div>}
     {sumTable("Per zone",byZone)}
     {sumTable("Per type",byType)}
-    {hist.length>0&&<>
-      <div className="card-title" style={{fontSize:14}}>Per cut-off</div>
-      <div style={{overflowX:"auto",marginBottom:14}}><table className="tbl" style={{fontSize:12}}>
-        <thead>{groupHead(1,0)}<tr><th>Cut-off</th>{heads()}</tr></thead>
-        <tbody>{hist.map(function(x){var c=x.c;
-          return <tr key={c.id} style={{outline:c.id===cur.id?"2px solid var(--gold)":undefined,cursor:"pointer"}} onClick={function(){setCurId(c.id);}} title="Analyse this cut-off">
-            <td style={{whiteSpace:"nowrap"}}><b>{fmtDate(c.date)}</b>{c.label?" — "+c.label:""}{c.closed?" 🔒":""}</td>
-            {cells(function(set){return conStdTot(x.rows,set);})}</tr>;})}</tbody></table></div>
-    </>}
+    <ConStdTable title="Per cut-off" first="Cut-off" sets={sets} items={hist.map(function(x){var c=x.c;
+      return{key:c.id,label:<><b>{fmtDate(c.date)}</b>{c.label?" — "+c.label:""}{c.closed?" 🔒":""}</>,rows:x.rows,hl:c.id===cur.id,onClick:function(){setCurId(c.id);},tip:"Analyse this cut-off"};})}/>
     <div style={{fontSize:11,color:"#888"}}>Same columns everywhere: budget · progress % · earned (budget × %) · poured at the cut-off · loss / gain (earned − poured) · % · budget remain (budget − earned) · real remain (RTS real typed in the Cut-off tab) · var on the remain (budget remain − real remain) · EOS total (poured + real remain) · var EOS (budget − EOS) · % var. Against the drawings, the drawings take the place of the budget. A loss is negative (red), a gain positive (green). Closed cut-offs show their frozen figures.</div>
   </div>;
 }
