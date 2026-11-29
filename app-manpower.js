@@ -536,9 +536,12 @@ function MpOverview({M,M0,filtered,fWbs,knownActs,onOpenWeek,onAlignPlan,bRec,me
       <InvBig label="Planned · whole duration" value={t.budget} unit="h" colour={MP_COL_BUDGET} sub={t.planStart?fmtDate(t.planStart)+" → "+fmtDate(addCalDays(t.planEnd,6))+" · "+t.planWeeks+" weeks":""}/>
       <InvBig label="Planned to date" value={t.cutoff?t.budgetToDate:null} unit="h" colour={MP_COL_BUDGET} sub={t.cutoff?"to W"+mpIsoWeek(t.cutoff):"no real hours yet"}/>
       <InvBig label="Spent to date" value={t.real} unit="h" colour={MP_COL_REAL} sub={rate&&t.real?eur(t.real)+" at "+invFmt(rate,2)+" €/h":""}/>
+      {/* Remaining to spend = remaining planned: the plan after the cut-off, put forward */}
+      <div style={{flex:"1 1 200px",display:"flex"}}><InvBig label="⏳ Remaining to spend (planned)" value={t.remaining} unit="h" colour={MP_COL_BUDGET} bg="var(--gold-soft)"
+        sub={(t.cutoff?"planned after W"+mpIsoWeek(t.cutoff):"whole plan, no real hours yet")+(rate?" · "+eur(t.remaining):"")
+          +(hasB?" · budget left "+invFmt(t.bgt-(t.cutoff?t.bgtToDate:0),0)+" h ("+mpSigned(t.bgt-(t.cutoff?t.bgtToDate:0)-t.remaining)+" h vs remaining planned)":"")}/></div>
       {hasB&&<InvBig label="Variance vs budget" value={t.bgtDiff} unit="h" colour={t.bgtDiff===null?null:mpVarCol(t.bgtPct)} sub={t.bgtPct===null?"budget − spent to date":(t.bgtPct>0?"+":"")+t.bgtPct+" % · "+(rate?eur(t.bgtDiff)+" · ":"")+(t.bgtDiff<0?"overspent":t.bgtDiff>0?"under budget":"on budget")}/>}
       <InvBig label="Variance vs planned" value={t.diff} unit="h" colour={t.diff===null?null:mpVarCol(t.pct)} sub={t.pct===null?"planned − spent to date":(t.pct>0?"+":"")+t.pct+" % · "+(t.diff<0?"above plan":t.diff>0?"below plan":"on plan")}/>
-      <InvBig label="Remaining planned" value={t.remaining} unit="h" sub="plan after the cut-off"/>
       <InvBig label="Forecast at completion" value={t.eac} unit="h" colour={(hasB?t.eacBgtDiff:t.eacDiff)<0?"#b3302a":"#1e6b3a"} sub={"spent + remaining planned · "+(hasB?mpSigned(t.eacBgtDiff)+" h vs budget"+(rate?" ("+eur(t.eacBgtDiff)+")":""):mpSigned(t.eacDiff)+" h vs planned")}/>
       <InvBig label="Peak workers" value={t.peak} sub={t.peakWeek?"W"+mpIsoWeek(t.peakWeek)+" · "+fmtDate(t.peakWeek):""}/>
     </div>
@@ -778,6 +781,7 @@ function mpOpenReport(M,bRec,notes,filterLabel,bWbs){
     ["Spent to date",h(t.real)+" h",eur(t.real)]);
   if(hasB)kpi.push(["Variance vs budget",sg(t.bgtDiff)+" h",(t.bgtPct!==null?(t.bgtPct>0?"+":"")+t.bgtPct+" % · ":"")+eur(t.bgtDiff)]);
   kpi.push(["Variance vs planned",sg(t.diff)+" h",t.pct!==null?(t.pct>0?"+":"")+t.pct+" %":""],
+    ["Remaining to spend (planned)",h(t.remaining)+" h",t.cutoff?"planned after W"+mpIsoWeek(t.cutoff):"whole plan"],
     ["Forecast at completion",h(t.eac)+" h",hasB?sg(t.eacBgtDiff)+" h vs budget":sg(t.eacDiff)+" h vs planned"]);
   var html='<style>.mp h1{font-size:20px;margin:0 0 2px}.mp h2{font-size:14px;margin:18px 0 6px;border-bottom:2px solid #14171c;padding-bottom:3px}'+
     '.mp .sub{color:#666;font-size:11.5px;margin-bottom:10px}.mp table{border-collapse:collapse;width:100%;font-size:10.5px}'+
@@ -1081,7 +1085,7 @@ function MpMonths({M}){
             <td data-l="Planned to date" style={{textAlign:"right",fontFamily:"var(--font-mono)"}}>{t.cutoff?invFmt(t.budgetToDate,0):"—"}</td>
             <td data-l="Real" style={{textAlign:"right",fontFamily:"var(--font-mono)",fontWeight:800,color:MP_COL_REAL}}>{invFmt(t.real,0)}</td>
             <td data-l="Variance" style={{textAlign:"right",fontFamily:"var(--font-mono)",fontWeight:800,color:mpVarCol(t.pct)}}>{t.diff===null?"—":mpSigned(t.diff)}{t.pct!==null?<span style={{fontSize:10,marginLeft:4}}>{(t.pct>0?"+":"")+t.pct}%</span>:null}</td>
-            <td data-l="Forecast" colSpan={hasB?4:3} style={{fontSize:11.5,color:"#555"}}>Remaining planned {invFmt(t.remaining,0)} h · forecast at completion <b style={{color:(hasB?t.eacBgtDiff:t.eacDiff)<0?"#b3302a":"#1e6b3a"}}>{invFmt(t.eac,0)} h ({hasB?mpSigned(t.eacBgtDiff)+" vs budget":mpSigned(t.eacDiff)+" vs planned"})</b></td>
+            <td data-l="Forecast" colSpan={hasB?4:3} style={{fontSize:11.5,color:"#555"}}>Remaining to spend (planned) <b>{invFmt(t.remaining,0)} h</b> · forecast at completion <b style={{color:(hasB?t.eacBgtDiff:t.eacDiff)<0?"#b3302a":"#1e6b3a"}}>{invFmt(t.eac,0)} h ({hasB?mpSigned(t.eacBgtDiff)+" vs budget":mpSigned(t.eacDiff)+" vs planned"})</b></td>
           </tr>
         </tbody>
       </table>
