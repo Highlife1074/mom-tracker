@@ -30,7 +30,7 @@
 // _invHas, invCanDelete, _invUpsert, _invRemove (app-inventory).
 // ===========================================================================
 
-var CON_VERSION="2026-11-29-c";
+var CON_VERSION="2026-11-29-d";
 var CON_UNIT="m³";
 var CON_DEFAULT_TYPES=["C15 blinding","C30/37","C40/50","C50/60","C60/75"];
 var CON_WARN_PCT=3;            // a variance above this % of the theoretical is flagged
@@ -532,13 +532,12 @@ function ConOverview({types,saveTypes,wbs,rawWbs,saveWbs,edit,pours,savePours,re
       {dwgShown>CON_EPS&&<InvBig label="Drawings" value={dwgShown} unit={unit} colour="#8a3a1c" sub={"budget − drawings "+(theoShown-dwgShown>0?"+":"")+conFmt(theoShown-dwgShown)+(theoShown>CON_EPS?" ("+conPct((theoShown-dwgShown)/theoShown*100)+")":"")}/>}
       <InvBig label="Planned to date" value={plannedToDate} unit={unit} sub={pastReal?"= poured, never above the theoretical of each WBS":"theoretical spread over the WBS dates"}/>
       <InvBig label="Poured to date" value={tot.real} unit={unit} sub="real volume (pours)"/>
-      <InvBig label="Real progress (earned)" value={last?last.earned:null} unit={unit} colour={CON_COL_EARN}
-        sub={last?"cut-off "+fmtDate(last.date)+" · "+(last.theoAll>0?(last.earned/last.theoAll*100).toFixed(1)+"% of budget":""):"needs a cut-off with progress % typed"}/>
-      <InvBig label={"Concrete "+(last?conLossWord(last.variance):"loss / gain")} value={last?Math.abs(last.variance):null} unit={unit} colour={last?conLossCol(last.variance):null}
-        sub={last?"earned "+conFmt(last.earned)+" − poured "+conFmt(last.real)+(last.varPct!==null?" ("+conPct(last.varPct)+")":"")+" · "+last.nPct+" WBS with progress":"earned − real poured, at a cut-off"}/>
-      <InvBig label="EOS" value={last?last.eac:null} unit={unit} colour={last?conLossCol(last.eacVar):null}
-        sub={last?"cut-off "+fmtDate(last.date)+" · poured + RTS real"+(last.nRtsMissing?" · ⚠ "+last.nRtsMissing+" WBS with something left and no RTS real":""):"from the cut-off"}/>
     </div>
+    {last&&(function(){var lr=conCutoffRows(last.cutoff,list,pours,typeIds),hasD=lr.some(function(r){return r.hasDwg;});
+      return <>
+        <ConStdStrip s={conStdTot(lr,"b")} set="b" title={"Last cut-off "+fmtDate(last.date)+" — vs budget"} note={last.nPct+" WBS with progress"+(last.closed?" · 🔒 frozen":"")}/>
+        {hasD&&<ConStdStrip s={conStdTot(lr,"d")} set="d" title={"Last cut-off "+fmtDate(last.date)+" — vs drawings"}/>}
+      </>;})()}
     {(alerts.length>0||!last)&&<div className="card" style={{marginBottom:12,borderLeft:"4px solid #ef6c00",padding:"10px 14px"}}>
       <div style={{fontWeight:700,fontSize:13.5,marginBottom:4}}>{alerts.length?"⚠ To look at":"Loss / gain"}</div>
       {!last&&<div style={{fontSize:12,color:"#555"}}>The loss or gain of concrete is measured only at a cut-off, against the progress % typed for each WBS. <button className="btn btn-sm" onClick={function(){onGo("cutoff");}}>Go to the cut-offs</button></div>}
@@ -1557,19 +1556,8 @@ function ConPasteModal({types,wbs,saveTypes,onImport,onClose}){
 
 // ---------------------------------------------------------------- analysis (variances)
 // Read only. Every variance = reference − real (loss < 0, red). At the cut-off chosen (default the
-// latest): tiles, WBS ranked from the worst loss with diverging bars, per zone, per type, and the
-// history of the cut-offs. Budget / Drawings / Both = what is shown (localStorage pp_con_anbasis).
-function ConVarBar({v,max,pct}){
-  if(v===null||v===undefined)return <span style={{color:"#bbb"}}>—</span>;
-  var w=max>CON_EPS?Math.min(1,Math.abs(v)/max)*50:0,col=conLossCol(v)||"#999";
-  return <div style={{display:"flex",alignItems:"center",gap:6,minWidth:190}}>
-    <div style={{position:"relative",width:110,height:10,background:"#f2f0eb",borderRadius:3,flex:"none"}}>
-      <div style={{position:"absolute",left:"50%",top:-2,bottom:-2,width:1,background:"#bbb"}}/>
-      <div style={{position:"absolute",top:0,bottom:0,borderRadius:3,background:col,opacity:.8,left:v<0?(50-w)+"%":"50%",width:w+"%"}}/>
-    </div>
-    <span style={{fontWeight:700,color:conLossCol(v),fontVariantNumeric:"tabular-nums",whiteSpace:"nowrap"}}>{(v>0?"+":"")+conFmt(v)}{pct!==null&&pct!==undefined&&<span style={{fontSize:10,fontWeight:400,marginLeft:4}}>{conPct(pct)}</span>}</span>
-  </div>;
-}
+// latest): the standard columns (CON_STD_COLS) as tiles, WBS ranked from the worst, per zone, per type,
+// and per cut-off. Budget / Drawings / Both = what is shown (localStorage pp_con_anbasis).
 function ConAnalysis({types,wbs,pours,cutoffs,zones,onGo}){
   cutoffs=cutoffs||[];
   var sorted=cutoffs.filter(function(c){return c.date&&isValidDate(c.date);}).slice().sort(function(a,b){return a.date<b.date?1:a.date>b.date?-1:0;});
@@ -1582,42 +1570,39 @@ function ConAnalysis({types,wbs,pours,cutoffs,zones,onGo}){
   var cur=cutoffs.find(function(c){return c.id===curId;})||sorted[0]||null;
   if(!cur)return <div className="empty"><div className="empty-ico">📉</div><div className="empty-txt">The variances are measured at a cut-off, against the progress % typed for each WBS. No cut-off yet.</div>
     <div style={{marginTop:12}}><button className="btn btn-pri" onClick={function(){onGo("cutoff");}}>Go to the cut-offs</button></div></div>;
-  var showB=basis!=="dwg",showD=basis!=="budget";
+  var sets=basis==="both"?["b","d"]:[basis==="dwg"?"d":"b"];
   var allIds=types.map(function(t){return t.id;}),typeIds=typeId?[typeId]:allIds;
   var list=wbs.filter(function(w){return !zone||w.zone===zone;});
   var rows=conCutoffRows(cur,list,pours,typeIds);
   var tot=conCutoffTotals(rows);
   var R={textAlign:"right"};
-  // WBS ranked from the worst loss (on the budget, or on the drawings when only they are shown)
-  var key=basis==="dwg"?"varDwg":"variance";
-  var ranked=rows.filter(function(r){return r[key]!==null&&r[key]!==undefined&&Math.abs(r[key])>CON_EPS;}).sort(function(a,b){return a[key]-b[key];});
+  // standard header / cells of a table, one block of 12 columns per analysis shown
+  function bg(set){return set==="d"?CON_BG_DWG:CON_BG_BUD;}
+  function heads(){return sets.map(function(set){var lb=conStdLabels(set);
+    return CON_STD_COLS.map(function(c,i){return <th key={set+c[0]} style={Object.assign({background:set==="d"?"#f9d6c8":"#d6e3f6"},R)} title={c[2]}>{lb[i]}</th>;});});}
+  function groupHead(lead,tail){return <tr>{lead>0&&<th colSpan={lead}/>}{sets.map(function(set){return <th key={set} colSpan={12} style={{textAlign:"center",background:set==="d"?"#f9d6c8":"#d6e3f6",color:set==="d"?"#8a3a1c":"var(--brand-ink,#173b63)"}}>{set==="d"?"Analysis vs drawings":"Analysis vs budget"}</th>;})}{tail>0&&<th colSpan={tail}/>}</tr>;}
+  function cells(per){return sets.map(function(set){var s=per(set);
+    return CON_STD_COLS.map(function(c){var k=c[0];
+      return <td key={set+k} style={Object.assign({background:bg(set),fontWeight:conStdBold(k)?700:undefined,color:conStdCol(s,k)||undefined,whiteSpace:"nowrap"},R)}>{conStdTxt(s,k)}</td>;});});}
+  // WBS ranked from the worst loss: var EOS (budget − EOS) of the first analysis shown, then loss / gain
+  var fk=sets[0];
+  var ranked=rows.map(function(r){return{r:r,s:conStd(r,fk)};}).filter(function(x){return !x.s.na&&(Math.abs(x.s.VE||0)>CON_EPS||Math.abs(x.s.LG||0)>CON_EPS);})
+    .sort(function(a,b){return (a.s.VE||0)-(b.s.VE||0)||((a.s.LG||0)-(b.s.LG||0));});
   var shown=all?ranked:ranked.slice(0,15);
-  var maxV=Math.max.apply(null,[CON_EPS].concat(rows.map(function(r){return Math.max(Math.abs(r.variance||0),Math.abs(r.varDwg||0));})));
-  function block(label,ws,tids){var t=conCutoffTotals(conCutoffRows(cur,ws,pours,tids));return{label:label,t:t};}
+  function block(label,ws,tids){return{label:label,rows:conCutoffRows(cur,ws,pours,tids)};}
   var zoneNames=[...new Set(list.map(function(w){return w.zone||"";}))].sort();
-  var byZone=zone?[]:zoneNames.map(function(z){return block(z||"(no zone)",list.filter(function(w){return (w.zone||"")===z;}),typeIds);}).filter(function(x){return x.t.nPct||x.t.nDwg;});
-  var byType=typeId?[]:conSortTypes(types).map(function(t){return block(t.name,list,[t.id]);}).filter(function(x){return x.t.nPct||x.t.nDwg;});
-  var ztMax=Math.max.apply(null,[CON_EPS].concat(byZone.concat(byType).map(function(x){return Math.max(Math.abs(x.t.variance||0),Math.abs(x.t.nDwg?x.t.varDwg:0));})));
+  var byZone=zone?[]:zoneNames.map(function(z){return block(z||"(no zone)",list.filter(function(w){return (w.zone||"")===z;}),typeIds);}).filter(function(x){return x.rows.length;});
+  var byType=typeId?[]:conSortTypes(types).map(function(t){return block(t.name,list,[t.id]);}).filter(function(x){return x.rows.some(function(r){return r.theo>CON_EPS||r.real>CON_EPS;});});
   function sumTable(title,items){
     if(items.length<2)return null;
-    return <div style={{flex:"1 1 480px",minWidth:0}}>
+    return <>
       <div className="card-title" style={{fontSize:14}}>{title}</div>
       <div style={{overflowX:"auto",marginBottom:14}}><table className="tbl" style={{fontSize:12}}>
-        <thead><tr><th>{title.replace("Per ","")}</th><th style={R}>WBS with %</th>
-          {showB&&<th title="Budget unlocked − poured">vs budget</th>}{showD&&<th title="Drawings unlocked − poured (WBS with drawings)">vs drawings</th>}
-          {showB&&<th style={R} title="Budget − EOS (poured + RTS real)">Budget − EOS</th>}{showD&&<th style={R} title="Drawings − EOS">Drawings − EOS</th>}</tr></thead>
-        <tbody>{items.map(function(x){var t=x.t;
-          return <tr key={x.label}><td><b>{x.label}</b></td><td style={R}>{t.nPct}</td>
-            {showB&&<td>{t.nPct?<ConVarBar v={t.variance} max={ztMax} pct={t.varPct}/>:"—"}</td>}
-            {showD&&<td>{t.nDwg?<ConVarBar v={t.varDwg} max={ztMax} pct={t.varDwgPct}/>:<span style={{color:"#bbb"}}>—</span>}</td>}
-            {showB&&<td style={Object.assign({fontWeight:600,color:conLossCol(t.eacVar)},R)}>{t.eacVar===null?"—":(t.eacVar>0?"+":"")+conFmt(t.eacVar)}</td>}
-            {showD&&<td style={Object.assign({fontWeight:600,color:conLossCol(t.eacVarDwg)},R)}>{t.eacVarDwg===null?"—":(t.eacVarDwg>0?"+":"")+conFmt(t.eacVarDwg)}</td>}</tr>;})}</tbody></table></div></div>;
+        <thead>{groupHead(1,0)}<tr><th>{title.replace("Per ","")}</th>{heads()}</tr></thead>
+        <tbody>{items.map(function(x){return <tr key={x.label}><td><b>{x.label}</b></td>{cells(function(set){return conStdTot(x.rows,set);})}</tr>;})}</tbody></table></div></>;
   }
-  // history: every cut-off, same filters
-  var hist=sorted.map(function(c){return{c:c,t:conCutoffTotals(conCutoffRows(c,list,pours,typeIds))};}).filter(function(x){return x.t.nPct;});
-  var hMax=Math.max.apply(null,[CON_EPS].concat(hist.map(function(x){return Math.max(Math.abs(x.t.variance||0),Math.abs(x.t.nDwg?x.t.varDwg:0));})));
+  var hist=sorted.map(function(c){return{c:c,rows:conCutoffRows(c,list,pours,typeIds)};}).filter(function(x){return x.rows.some(function(r){return r.hasPct;});});
   var wbsZones=[...new Set(wbs.map(function(w){return w.zone;}).filter(Boolean))];
-  function big(label,v,sub,bg){return <InvBig bg={bg} label={label} value={v===null||v===undefined?null:v} unit={CON_UNIT} colour={v===null||v===undefined?null:conLossCol(v)} sub={sub}/>;}
   return <div>
     <div className="filter-bar">
       <select value={cur.id} onChange={function(e){setCurId(e.target.value);}} style={{width:"auto",fontWeight:700}}>
@@ -1633,49 +1618,29 @@ function ConAnalysis({types,wbs,pours,cutoffs,zones,onGo}){
         <button className={"fchip"+(basis==="both"?" on":"")} onClick={function(){setBasis("both");}}>Both</button>
       </span>
     </div>
-    <div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:12}}>
-      {showB&&big("Gain (+) / loss (−) vs budget",tot.nPct?tot.variance:null,tot.nPct?"budget unlocked "+conFmt(tot.earned)+" − poured "+conFmt(tot.real)+" ("+conPct(tot.varPct)+") · "+tot.nPct+" WBS with %":"no WBS with a %",CON_BG_BUD)}
-      {showD&&big("Gain (+) / loss (−) vs drawings",tot.nDwg?tot.varDwg:null,tot.nDwg?"drawings unlocked "+conFmt(tot.earnedDwg)+" − poured "+conFmt(tot.realDwg)+" ("+conPct(tot.varDwgPct)+") · "+tot.nDwg+" WBS":"no WBS with a % and drawings",CON_BG_DWG)}
-      {showB&&big("Budget − EOS",tot.nEac?tot.eacVar:null,tot.nEac?"budget "+conFmt(tot.theoEac)+" − EOS "+conFmt(tot.eac)+(tot.nRtsMissing?" · ⚠ "+tot.nRtsMissing+" WBS without RTS real":""):"",CON_BG_BUD)}
-      {showD&&big("Drawings − EOS",tot.eacVarDwg,tot.eacVarDwg!==null?"drawings "+conFmt(tot.dwgEac)+" − EOS "+conFmt(tot.eacDwg)+" (WBS with drawings)":"no drawings quantities",CON_BG_DWG)}
-      {showD&&showB&&big("Budget − drawings",tot.dwgAll>CON_EPS?tot.theoAll-tot.dwgAll:null,"negative = the drawings need more than the budget")}
-    </div>
-    {tot.nNoPct>0&&<div style={{fontSize:12,color:"#ef6c00",marginBottom:8}}>⚠ {tot.nNoPct} WBS have no progress % at this cut-off ({conFmt(tot.theoNoPct)} {CON_UNIT} budget, {conFmt(tot.realNoPct)} {CON_UNIT} poured): they are left out of the gain / loss. <button className="btn btn-sm" onClick={function(){onGo("cutoff");}}>Type the %</button></div>}
-    <div className="card-title" style={{fontSize:14,display:"flex",alignItems:"center",gap:10}}>WBS from the worst loss <span style={{fontSize:12,fontWeight:400,color:"#888"}}>— sorted on the {basis==="dwg"?"drawings":"budget"} · {ranked.length} WBS with a variance</span>
+    {sets.map(function(set){return <ConStdStrip key={set} s={conStdTot(rows,set)} set={set} title={set==="d"?"Analysis vs drawings":"Analysis vs budget"} note={set==="d"?(tot.nDwg?tot.nDwg+" WBS with % and drawings":""):rows.length+" WBS · "+tot.nPct+" with %"}/>;})}
+    {tot.nNoPct>0&&<div style={{fontSize:12,color:"#ef6c00",marginBottom:8}}>⚠ {tot.nNoPct} WBS have no progress % at this cut-off ({conFmt(tot.theoNoPct)} {CON_UNIT} budget, {conFmt(tot.realNoPct)} {CON_UNIT} poured): no earned, no loss / gain. <button className="btn btn-sm" onClick={function(){onGo("cutoff");}}>Type the %</button></div>}
+    <div className="card-title" style={{fontSize:14,display:"flex",alignItems:"center",gap:10}}>WBS from the worst <span style={{fontSize:12,fontWeight:400,color:"#888"}}>— sorted on the var EOS {fk==="d"?"vs drawings":"vs budget"} · {ranked.length} WBS with a variance</span>
       <span style={{flex:1}}/>{ranked.length>15&&<button className="btn btn-sm" onClick={function(){setAll(!all);}}>{all?"Show the 15 first":"Show all "+ranked.length}</button>}</div>
-    {!ranked.length?<div style={{fontSize:12,color:"#888",marginBottom:14}}>No variance at this cut-off{basis==="dwg"?" against the drawings (type drawings quantities in the WBS tab)":""}.</div>:
+    {!ranked.length?<div style={{fontSize:12,color:"#888",marginBottom:14}}>No variance at this cut-off{fk==="d"?" against the drawings (type drawings quantities in the WBS tab)":""}.</div>:
     <div style={{overflowX:"auto",marginBottom:14}}><table className="tbl" style={{fontSize:12}}>
-      <thead><tr><th>WBS</th><th>Zone</th><th style={R}>Progress</th><th style={R}>Poured at cut-off</th>
-        {showB&&<><th style={R}>Budget</th><th style={R}>Budget unlocked</th><th>Gain (+) / loss (−) vs budget</th></>}
-        {showD&&<><th style={R}>Drawings</th><th style={R}>Drawings unlocked</th><th>Gain (+) / loss (−) vs drawings</th></>}
-        <th>Explanation</th></tr></thead>
-      <tbody>{shown.map(function(r){var ln=conCutoffLine(cur,r.wbs.id)||{};
-        return <tr key={r.wbs.id}><td><b>{r.wbs.code}</b> {r.wbs.name}</td><td>{r.wbs.zone}</td><td style={R}>{r.hasPct?r.pct.toFixed(0)+"%":"—"}</td><td style={R}>{conFmt(r.real)}</td>
-          {showB&&<><td style={R}>{conFmt(r.theo)}</td><td style={R}>{r.hasPct?conFmt(r.earned):"—"}</td><td><ConVarBar v={r.variance} max={maxV} pct={r.varPct}/></td></>}
-          {showD&&<><td style={R}>{r.hasDwg?conFmt(r.dwg):"—"}</td><td style={R}>{r.varDwg!==null?conFmt(r.earnedDwg):"—"}</td><td><ConVarBar v={r.varDwg} max={maxV} pct={r.varDwgPct}/></td></>}
-          <td style={{fontSize:11.5,color:"#555",maxWidth:260,whiteSpace:"pre-wrap"}}>{ln.note||""}</td></tr>;})}</tbody></table></div>}
-    <div style={{display:"flex",gap:16,flexWrap:"wrap"}}>
-      {sumTable("Per zone",byZone)}
-      {sumTable("Per type",byType)}
-    </div>
+      <thead>{groupHead(2,1)}<tr><th>WBS</th><th>Zone</th>{heads()}<th>Explanation</th></tr></thead>
+      <tbody>{shown.map(function(x){var r=x.r,ln=conCutoffLine(cur,r.wbs.id)||{};
+        return <tr key={r.wbs.id}><td style={{whiteSpace:"nowrap"}}><b>{r.wbs.code}</b> {r.wbs.name}</td><td>{r.wbs.zone}</td>
+          {cells(function(set){return conStd(r,set);})}
+          <td style={{fontSize:11.5,color:"#555",minWidth:200,maxWidth:300,whiteSpace:"pre-wrap"}}>{ln.note||""}</td></tr>;})}</tbody></table></div>}
+    {sumTable("Per zone",byZone)}
+    {sumTable("Per type",byType)}
     {hist.length>0&&<>
       <div className="card-title" style={{fontSize:14}}>Per cut-off</div>
       <div style={{overflowX:"auto",marginBottom:14}}><table className="tbl" style={{fontSize:12}}>
-        <thead><tr><th>Cut-off</th><th style={R}>Progress</th><th style={R}>Poured at cut-off</th>
-          {showB&&<><th style={R}>Budget unlocked</th><th>vs budget</th><th style={R}>Budget − EOS</th></>}
-          {showD&&<><th style={R}>Drawings unlocked</th><th>vs drawings</th><th style={R}>Drawings − EOS</th></>}
-          <th style={R}>WBS without %</th></tr></thead>
-        <tbody>{hist.map(function(x){var t=x.t,c=x.c;
-          return <tr key={c.id} style={{background:c.id===cur.id?"var(--gold-soft)":undefined,cursor:"pointer"}} onClick={function(){setCurId(c.id);}} title="Analyse this cut-off">
-            <td><b>{fmtDate(c.date)}</b>{c.label?" — "+c.label:""}{c.closed?" 🔒":""}</td>
-            <td style={R}>{t.theoAll>0?(t.earned/t.theoAll*100).toFixed(1)+"%":"—"}</td><td style={R}>{conFmt(t.realAll)}</td>
-            {showB&&<><td style={R}>{conFmt(t.earned)}</td><td><ConVarBar v={t.variance} max={hMax} pct={t.varPct}/></td>
-              <td style={Object.assign({fontWeight:600,color:conLossCol(t.eacVar)},R)}>{t.eacVar===null?"—":(t.eacVar>0?"+":"")+conFmt(t.eacVar)}{t.nRtsMissing?" ⚠":""}</td></>}
-            {showD&&<><td style={R}>{t.nDwg?conFmt(t.earnedDwg):"—"}</td><td>{t.nDwg?<ConVarBar v={t.varDwg} max={hMax} pct={t.varDwgPct}/>:<span style={{color:"#bbb"}}>—</span>}</td>
-              <td style={Object.assign({fontWeight:600,color:conLossCol(t.eacVarDwg)},R)}>{t.eacVarDwg===null?"—":(t.eacVarDwg>0?"+":"")+conFmt(t.eacVarDwg)}</td></>}
-            <td style={Object.assign({color:t.nNoPct?"#ef6c00":"#888"},R)}>{t.nNoPct?t.nNoPct+" ("+conFmt(t.realNoPct)+" poured)":"—"}</td></tr>;})}</tbody></table></div>
+        <thead>{groupHead(1,0)}<tr><th>Cut-off</th>{heads()}</tr></thead>
+        <tbody>{hist.map(function(x){var c=x.c;
+          return <tr key={c.id} style={{outline:c.id===cur.id?"2px solid var(--gold)":undefined,cursor:"pointer"}} onClick={function(){setCurId(c.id);}} title="Analyse this cut-off">
+            <td style={{whiteSpace:"nowrap"}}><b>{fmtDate(c.date)}</b>{c.label?" — "+c.label:""}{c.closed?" 🔒":""}</td>
+            {cells(function(set){return conStdTot(x.rows,set);})}</tr>;})}</tbody></table></div>
     </>}
-    <div style={{fontSize:11,color:"#888"}}>Every variance = reference − real: a loss is negative (red), a gain positive (green). Vs budget = budget × progress % − poured at the cut-off; vs drawings = drawings × the same % − poured, on the WBS with drawings quantities. Budget / Drawings − EOS = what the WBS should cost against what they will cost (poured + RTS real typed at the cut-off). Closed cut-offs show their frozen figures. The progress %, the RTS real and the explanations are typed in the Cut-off tab.</div>
+    <div style={{fontSize:11,color:"#888"}}>Same columns everywhere: budget · progress % · earned (budget × %) · poured at the cut-off · loss / gain (earned − poured) · % · budget remain (budget − earned) · real remain (RTS real typed in the Cut-off tab) · var on the remain (budget remain − real remain) · EOS total (poured + real remain) · var EOS (budget − EOS) · % var. Against the drawings, the drawings take the place of the budget. A loss is negative (red), a gain positive (green). Closed cut-offs show their frozen figures.</div>
   </div>;
 }
 
@@ -2072,6 +2037,8 @@ function conCutoffRows(c,wbs,pours,typeIds,opt){
     // EOS (estimate, shown as "EOS") = poured to date + RTS real typed (empty = nothing left),
     // on EVERY WBS — also those without a progress % — so the total adds up: Σ EOS = Σ poured + Σ RTS real.
     // rtsMissing (a WBS with a % whose RTS real is not typed) is only a warning.
+    // a WBS whose RTS real is typed on at least one type is not "to type": its other types count 0
+    if(r.adjusted)r.rtsMissing=false;
     r.hasEac=true;
     r.eac=r.real+r.rtsReal;
     r.eacVar=r.theo-r.eac;
@@ -2116,6 +2083,70 @@ function conCutoffTotals(rows){
   t.eacDwgPct=t.dwgEac>CON_EPS?t.eacVarDwg/t.dwgEac*100:null;
   return t;
 }
+// ---- The standard cost-control columns, the same in every concrete cut-off view (screen, report, Excel):
+// BUDGET · PROGRESS % · EARNED · POURED · LOSS / GAIN · % · BUDGET REMAIN · REAL REMAIN · VAR ON THE REMAIN ·
+// EOS TOTAL · VAR EOS · % VAR. set "b" = against the budget, "d" = against the drawings (the drawings take the
+// place of the budget). Every variance = reference − real (loss < 0):
+//   earned = budget × %, loss / gain = earned − poured, budget remain = budget − earned,
+//   real remain = RTS real typed, var on the remain = budget remain − real remain,
+//   EOS = poured + real remain, var EOS = budget − EOS (= loss / gain + var on the remain), % var = var EOS ÷ budget.
+var CON_STD_COLS=[
+  ["B","Budget","Budget (theoretical m³), or the drawings quantities"],["P","Progress %","Physical progress typed at the cut-off"],
+  ["E","Earned","Budget × progress %"],["R","Poured","Concrete poured up to the cut-off date"],
+  ["LG","Loss / gain","Earned − poured: < 0 loss, > 0 gain"],["LGp","%","Loss / gain ÷ earned"],
+  ["BR","Budget remain","Budget − earned"],["RR","Real remain","Remain to be spent, real: typed by hand (RTS real)"],
+  ["VR","Var on the remain","Budget remain − real remain: < 0 more to pour than the budget left"],
+  ["EOS","EOS total","Poured + real remain"],["VE","Var EOS","Budget − EOS (= loss / gain + var on the remain)"],["VEp","% var","Var EOS ÷ budget"]];
+function conStdLabels(set){return CON_STD_COLS.map(function(c){var l=c[1];if(set==="d")l=l.replace(/^Budget remain$/,"Drawings remain").replace(/^Budget$/,"Drawings");return l;});}
+function conStd(r,set){
+  var d=set==="d";
+  // real remain: typed (on at least one type; the others count 0, as in the EOS), else 0 when nothing is left, else to type
+  var RR=r.adjusted?r.rtsReal:r.rtsMissing?null:(r.rtsReal||0),miss=!r.adjusted&&!!r.rtsMissing;
+  if(d&&!r.hasDwg)return{na:true,R:r.real,P:r.hasPct?r.pct:null,RR:RR,rrMissing:miss,EOS:r.eac};
+  var B=d?r.dwg:r.theo,P=r.hasPct?r.pct:null,E=P===null?null:(d?r.earnedDwg:r.earned),R=r.real;
+  var LG=E===null?null:E-R,BR=E===null?null:B-E;
+  var VR=BR!==null&&RR!==null?BR-RR:null;
+  var EOS=R+(r.rtsReal||0),VE=B-EOS;
+  return{B:B,P:P,E:E,R:R,LG:LG,LGp:E>CON_EPS?LG/E*100:null,BR:BR,RR:RR,rrMissing:miss,VR:VR,EOS:EOS,VE:VE,VEp:B>CON_EPS?VE/B*100:null};
+}
+// Totals of the standard columns: sums of the rows that have the figure; progress % = earned ÷ budget
+// of the rows with a %.
+function conStdTot(rows,set){
+  var t={B:0,E:0,R:0,LG:0,BR:0,RR:0,VR:0,EOS:0,VE:0,bPct:0,n:0,nP:0,nVR:0,nMiss:0};
+  rows.forEach(function(r){var s=conStd(r,set);if(s.na)return;t.n++;
+    t.B+=s.B;t.R+=s.R;t.EOS+=s.EOS;t.VE+=s.VE;t.RR+=s.RR||0;if(s.rrMissing)t.nMiss++;
+    if(s.E!==null){t.nP++;t.E+=s.E;t.LG+=s.LG;t.BR+=s.BR;t.bPct+=s.B;}
+    if(s.VR!==null){t.nVR++;t.VR+=s.VR;}});
+  if(!t.n)return{na:true};
+  return{B:t.B,P:t.bPct>CON_EPS?t.E/t.bPct*100:null,E:t.nP?t.E:null,R:t.R,LG:t.nP?t.LG:null,LGp:t.E>CON_EPS?t.LG/t.E*100:null,
+    BR:t.nP?t.BR:null,RR:t.RR,VR:t.nVR?t.VR:null,EOS:t.EOS,VE:t.VE,VEp:t.B>CON_EPS?t.VE/t.B*100:null,n:t.n,nP:t.nP,nMiss:t.nMiss};
+}
+// Text of one standard figure (screen, report, Excel share it).
+function conStdTxt(s,k){
+  if(!s||s.na)return k==="R"&&s?conFmt(s.R):"—";
+  var v=s[k];if(v===null||v===undefined)return k==="RR"&&s.rrMissing?"to type":"—";
+  if(k==="P")return v.toFixed(v%1?1:0)+"%";
+  if(k==="LGp"||k==="VEp")return conPct(v);
+  if(k==="LG"||k==="VR"||k==="VE")return (v>0?"+":"")+conFmt(v);
+  return conFmt(v);
+}
+function conStdCol(s,k){if(!s||s.na)return null;if(k==="LG"||k==="LGp")return conLossCol(s.LG);if(k==="VR")return conLossCol(s.VR);if(k==="VE"||k==="VEp")return conLossCol(s.VE);if(k==="RR"&&s.rrMissing)return "#b35c00";return null;}
+function conStdBold(k){return k==="LG"||k==="VE"||k==="EOS";}
+// The 12 standard figures in a row of small tiles, in the standard order (CON_STD_COLS).
+function ConStdStrip({s,set,title,bg,note}){
+  var lb=conStdLabels(set),ink=set==="d"?"#8a3a1c":"var(--brand-ink,#173b63)";
+  return <div style={{background:bg||(set==="d"?CON_BG_DWG:CON_BG_BUD),borderRadius:8,padding:"8px 10px",marginBottom:10}}>
+    <div style={{fontSize:10.5,fontWeight:700,letterSpacing:".06em",textTransform:"uppercase",color:ink,marginBottom:6}}>{title}{note&&<span style={{fontWeight:400,textTransform:"none",letterSpacing:0,color:"#777",marginLeft:8}}>{note}</span>}</div>
+    {!s||s.na?<div style={{fontSize:12,color:"#888"}}>{set==="d"?"No drawings quantities typed (WBS tab).":"Nothing to show."}</div>:
+    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(104px,1fr))",gap:6}}>
+      {CON_STD_COLS.map(function(c,i){var k=c[0],col=conStdCol(s,k);
+        return <div key={k} title={c[2]} style={{background:"#fff",borderRadius:6,padding:"5px 8px",border:"1px solid rgba(0,0,0,.06)"}}>
+          <div style={{fontSize:9.5,fontWeight:700,letterSpacing:".04em",textTransform:"uppercase",color:"#777",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{lb[i]}</div>
+          <div style={{fontSize:16,fontWeight:conStdBold(k)?800:600,color:col||"var(--ink)",fontVariantNumeric:"tabular-nums"}}>{conStdTxt(s,k)}</div>
+          {k==="RR"&&s.nMiss?<div style={{fontSize:10,color:"#b35c00"}}>{s.nMiss} WBS to type</div>:null}</div>;})}
+    </div>}
+  </div>;
+}
 // ---- progress per group: lean concrete (C16/20, blinding…) apart from all the other concretes.
 // A type is lean when ticked in its editor (t.lean); not set yet → guessed from its name.
 function conIsLean(t){
@@ -2155,7 +2186,12 @@ function conGroupProgress(c,types,wbs,pours,whole){
       var bm=whole?manTot(t,"theo"):null,dm=whole?manTot(t,"dwg"):null;
       budget+=bm===null?bd:bm;dwgP+=dm===null?dd:dm;if(bm!==null)budMan=true;if(dm!==null)dwgMan=true;});
     var poured=0;Object.keys(realAt).forEach(function(k){poured+=conSum(realAt[k],ids);});
-    var r={ids:ids,basis:basis,basisQty:basis==="drawings"?dwgD:theoD,basisEarned:basis==="drawings"?earnD:earnT,pct:pct,nNoPct:nNoPct,
+    // real remain = the RTS real typed on the WBS, these types; a WBS with a quantity left and none typed = to type
+    var rr=0,nMiss=0;
+    wbs.forEach(function(w){var ln=conCutoffLine(c,w.id)||{},q=conSum(w.dwg,ids)>CON_EPS?conSum(w.dwg,ids):conSum(w.theo,ids);
+      if(ln.rts&&Object.keys(ln.rts).length)rr+=conSum(ln.rts,ids);
+      else if(q>CON_EPS&&!(_invHas(ln.pct)&&conClampPct(ln.pct)>=100))nMiss++;});
+    var r={rr:rr,nMiss:nMiss,ids:ids,basis:basis,basisQty:basis==="drawings"?dwgD:theoD,basisEarned:basis==="drawings"?earnD:earnT,pct:pct,nNoPct:nNoPct,
       budget:budget,budMan:budMan,dwg:dwgP,dwgMan:dwgMan,poured:poured};
     r.budgetEarned=pct===null?null:budget*pct;
     r.variance=pct===null?null:r.budgetEarned-poured;
@@ -2188,6 +2224,22 @@ function conGroupProgress(c,types,wbs,pours,whole){
   t.rtsB=t.ok?t.budget-t.budgetEarned:null;
   t.rtsD=t.okD&&t.dwg>CON_EPS&&t.dwgEarned!==null?t.dwg-t.dwgEarned:null;t.eac=t.ok?t.poured+t.rts:null;t.eacVar=t.ok?t.budget-t.eac:null;
   t.varDwg=t.okD&&t.dwgEarned>CON_EPS?t.dwgEarned-t.poured:null;
+  // The standard figures (CON_STD_COLS) of each group and of the total, vs budget and vs drawings.
+  function std(B,E,R,RR,P,nMiss){
+    if(!(B>CON_EPS))return{na:true};
+    var LG=E===null?null:E-R,BR=E===null?null:B-E,EOS=R+RR,VE=B-EOS;
+    return{B:B,P:P,E:E,R:R,LG:LG,LGp:E>CON_EPS?LG/E*100:null,BR:BR,RR:RR,VR:BR===null?null:BR-RR,EOS:EOS,VE:VE,VEp:VE/B*100,nMiss:nMiss};
+  }
+  groups.forEach(function(g){var P=g.pct===null?null:g.pct*100;
+    g.stdB=std(g.budget,g.pct===null?null:g.budget*g.pct,g.poured,g.rr,P,g.nMiss);
+    g.stdD=std(g.dwg,g.pct===null?null:g.dwg*g.pct,g.poured,g.rr,P,g.nMiss);});
+  function sumStd(k){
+    var o={B:0,E:0,R:0,RR:0,nMiss:0,ok:true,n:0};
+    groups.forEach(function(g){var x=g[k];if(x.na)return;o.n++;o.B+=x.B;o.R+=x.R;o.RR+=x.RR;o.nMiss+=x.nMiss||0;if(x.E===null)o.ok=false;else o.E+=x.E;});
+    if(!o.n)return{na:true};
+    return std(o.B,o.ok?o.E:null,o.R,o.RR,o.ok&&o.B>CON_EPS?o.E/o.B*100:null,o.nMiss);
+  }
+  t.stdB=sumStd("stdB");t.stdD=sumStd("stdD");
   return{groups:groups,total:t};
 }
 // One tile per group (lean concrete / other concretes) + a total tile: progress, poured, then the
@@ -2204,8 +2256,14 @@ function ConGroupProgress({gp,whole,basis}){
   function block(title,bg,col,rows){
     return <div style={{background:bg,borderRadius:6,padding:"6px 8px",marginTop:6}}>
       <div style={{fontSize:10.5,fontWeight:700,letterSpacing:".04em",textTransform:"uppercase",color:col,marginBottom:2}}>{title}</div>{rows}</div>;}
+  // the standard figures, in the standard order (CON_STD_COLS)
+  function stdLines(x,set){
+    if(!x||x.na)return <div style={{fontSize:12,color:"#888"}}>{set==="d"?"No drawings quantities.":"No budget."}</div>;
+    var lb=conStdLabels(set);
+    return CON_STD_COLS.map(function(c,i){var k=c[0];
+      return <React.Fragment key={k}>{line(lb[i],conStdTxt(x,k),{bold:conStdBold(k),col:conStdCol(x,k)||undefined,tip:c[2],sub:k==="RR"&&x.nMiss?x.nMiss+" to type":""})}</React.Fragment>;});
+  }
   function tile(g,isTot){
-    var eacB=nil(g.rtsB)?null:g.poured+g.rtsB,eacD=nil(g.rtsD)?null:g.poured+g.rtsD;
     return <div key={g.key} className="card" style={{flex:"1 1 280px",maxWidth:420,margin:0,padding:"10px 12px",borderTop:"3px solid "+(isTot?"var(--brand)":"var(--rule)")}}>
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",gap:8}}>
         <div><b style={{fontSize:13.5}}>{g.label}</b>{!isTot&&<div style={{fontSize:10.5,color:"#888"}}>{g.names.join(", ")}</div>}</div>
@@ -2214,21 +2272,8 @@ function ConGroupProgress({gp,whole,basis}){
       </div>
       {!isTot&&g.basis&&<div style={{fontSize:11,color:"#888",marginTop:2}} title="What the progress is measured on: each WBS's drawings, or its budget when it has no drawings">{conFmt(g.basisEarned)} done of {conFmt(g.basisQty)} {CON_UNIT} ({g.basis})</div>}
       {!isTot&&g.nNoPct>0&&<div style={{fontSize:11,color:"#ef6c00"}} title="Items with quantities but no progress % typed: counted at 0%">⚠ {g.nNoPct} WBS at 0% (no % typed)</div>}
-      <div style={{marginTop:4}}>{line("Poured at cut-off",conFmt(g.poured)+" "+CON_UNIT,{bold:true})}</div>
-      {showB&&block("vs budget",CON_BG_BUD,"var(--brand-ink,#173b63)",<>
-        {line("Budget",conFmt(g.budget),{sub:g.budMan?"typed total":""})}
-        {line("Budget unlocked",nil(g.budgetEarned)?"—":conFmt(g.budgetEarned),{tip:"Budget × progress"})}
-        {line("Gain (+) / loss (−)",sg(g.variance),{bold:true,col:nil(g.variance)?undefined:conLossCol(g.variance),sub:nil(g.varPct)?"":conPct(g.varPct),tip:"Budget unlocked − poured"})}
-        {line("RTS",nil(g.rtsB)?"—":conFmt(g.rtsB),{tip:"Budget − budget unlocked"})}
-        {line("EOS",eacB===null?"—":conFmt(eacB),{bold:true,col:eacB===null?undefined:conLossCol(g.budget-eacB),sub:eacB===null?"":sg(g.budget-eacB),tip:"Poured + RTS; small figure = Budget − EOS"})}
-      </>)}
-      {showD&&block("vs drawings",CON_BG_DWG,"#8a3a1c",<>
-        {line("Drawings",g.dwg>CON_EPS?conFmt(g.dwg):"—",{sub:g.dwgMan?"typed total":""})}
-        {line("Drawings unlocked",nil(g.dwgEarned)?"—":conFmt(g.dwgEarned),{tip:"Drawings × progress"})}
-        {line("Gain (+) / loss (−)",sg(g.varDwg),{bold:true,col:nil(g.varDwg)?undefined:conLossCol(g.varDwg),tip:"Drawings unlocked − poured"})}
-        {line("RTS",nil(g.rtsD)?"—":conFmt(g.rtsD),{tip:"Drawings × (1 − progress)"})}
-        {line("EOS",eacD===null?"—":conFmt(eacD),{bold:true,col:eacD===null?undefined:conLossCol(g.dwg-eacD),sub:eacD===null?"":sg(g.dwg-eacD),tip:"Poured + RTS; small figure = Drawings − EOS"})}
-      </>)}
+      {showB&&block("vs budget",CON_BG_BUD,"var(--brand-ink,#173b63)",stdLines(g.stdB,"b"))}
+      {showD&&block("vs drawings",CON_BG_DWG,"#8a3a1c",stdLines(g.stdD,"d"))}
     </div>;
   }
   return <div style={{marginBottom:12}}>
@@ -2237,7 +2282,7 @@ function ConGroupProgress({gp,whole,basis}){
       <span style={{fontSize:11,color:"#888"}}>the WBS progress applied to the total budget and drawings{whole?"":" · zone / search on: sums of the WBS shown"}</span>
       <button type="button" className="btn btn-sm" style={{padding:"1px 8px"}} onClick={function(){setHow(!how);}}>ⓘ How</button>
     </div>
-    {how&&<div style={{fontSize:11,color:"#666",marginBottom:8}}>Lean concrete is measured apart from all the other concretes (tick “Lean concrete” on a type in 🏷 Types, WBS tab). Progress of a group = Σ (quantity × progress % of each WBS) ÷ Σ quantities, the quantity of a WBS being its drawings, or its budget when it has no drawings; WBS without a % count at 0%. That % unlocks the group's total budget{whole?" (the typed project total when there is one)":""} and drawings, split per WBS or not. All types, whatever the type filter.{whole?"":" Zone / search filter on: totals are the sums of the WBS shown, typed project totals are not used."} RTS = what is left of the budget / of the drawings at that progress; EOS = poured + RTS.</div>}
+    {how&&<div style={{fontSize:11,color:"#666",marginBottom:8}}>Lean concrete is measured apart from all the other concretes (tick “Lean concrete” on a type in 🏷 Types, WBS tab). Progress of a group = Σ (quantity × progress % of each WBS) ÷ Σ quantities, the quantity of a WBS being its drawings, or its budget when it has no drawings; WBS without a % count at 0%. That % unlocks the group's total budget{whole?" (the typed project total when there is one)":""} and drawings, split per WBS or not. All types, whatever the type filter.{whole?"":" Zone / search filter on: totals are the sums of the WBS shown, typed project totals are not used."} Budget remain = budget − earned; real remain = the RTS real typed on the WBS of the group; EOS = poured + real remain; var EOS = budget − EOS.</div>}
     {!gp.groups.length?<div style={{fontSize:12,color:"#888"}}>No quantities yet.</div>:
     <div style={{display:"flex",gap:10,flexWrap:"wrap"}}>{gp.groups.map(function(g){return tile(g,false);})}{gp.groups.length>1&&tile(gp.total,true)}</div>}
   </div>;
@@ -2493,37 +2538,8 @@ function ConCutoff({types,wbs,pours,cutoffs,saveCutoffs,zones,edit,schedIx}){
       {edit&&invCanDelete()&&<button className="btn btn-sm" style={{color:"#b3302a"}} onClick={del}>Delete</button>}
       {newBtn}
     </div>
-    {(function(){
-      // Tiles: common figures, then one block per analysis (blue = vs budget, salmon = vs drawings).
-      var box=function(bg,title,kids){return <div style={{display:"flex",gap:8,flexWrap:"wrap",flex:"1 1 420px",padding:8,borderRadius:8,background:bg,alignContent:"flex-start"}}>
-        <div style={{width:"100%",fontSize:10.5,fontWeight:700,letterSpacing:".06em",textTransform:"uppercase",color:"var(--brand-ink,#173b63)"}}>{title}</div>{kids}</div>;};
-      var tB="#f6f9fe",tD="#fff6f2";
-      return <div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:12,alignItems:"stretch"}}>
-        <div style={{display:"flex",gap:8,flexWrap:"wrap",flex:"1 1 300px",padding:8,alignContent:"flex-start"}}>
-          <div style={{width:"100%",fontSize:10.5,fontWeight:700,letterSpacing:".06em",textTransform:"uppercase",color:"#888"}}>Common</div>
-          <InvBig label="Poured at cut-off" value={tot.realAll} unit={CON_UNIT} sub={"to "+fmtDate(cur.date)+(prevTot?" · +"+conFmt(tot.realAll-prevTot.realAll)+" in the period":"")}/>
-          <InvBig label="Remain to be spent, real" value={tot.nAdj?tot.rtsReal:null} unit={CON_UNIT} colour={tot.nRtsMissing?"#b35c00":null}
-            sub={"typed by hand · "+tot.nAdj+" WBS"+(tot.nRtsMissing?" · "+tot.nRtsMissing+" WBS still to type (no EOS)":"")}/>
-          <InvBig label="EOS" value={tot.nEac?tot.eac:null} unit={CON_UNIT} sub={"poured "+conFmt(tot.realAll)+" + RTS real "+conFmt(tot.rtsReal)+(tot.nRtsMissing?" · ⚠ "+tot.nRtsMissing+" WBS with something left and no RTS real (counted 0; RTS theo. "+conFmt(tot.rtsTheoMissing||0)+")":"")}/>
-        </div>
-        {showB&&box(CON_BG_BUD,"Analysis vs budget",<>
-          <InvBig bg={tB} label="Budget (theoretical)" value={tot.theoAll} unit={CON_UNIT} sub={rows.length+" WBS · "+label}/>
-          <InvBig bg={tB} label="Budget unlocked (earned)" value={tot.earned} unit={CON_UNIT} sub={(tot.pct===null?"":tot.pct.toFixed(1)+"% of the budget")+(prevTot?" · +"+conFmt(tot.earned-prevTot.earned)+" since "+fmtDate(prev.date):"")}/>
-          <InvBig bg={tB} label={"Concrete "+(tot.nPct?conLossWord(tot.variance):"loss / gain")+" vs budget"} value={tot.nPct?Math.abs(tot.variance):null} unit={CON_UNIT} colour={tot.nPct?conLossCol(tot.variance):null}
-            sub={tot.nPct?"earned "+conFmt(tot.earned)+" − poured "+conFmt(tot.real)+" ("+conPct(tot.varPct)+") · "+tot.nPct+" WBS with %":"type the progress % of the WBS"}/>
-          <InvBig bg={tB} label="RTS theo. on the budget" value={tot.nPct?tot.rtsTheoB:null} unit={CON_UNIT} sub="budget − earned"/>
-          <InvBig bg={tB} label="Budget − EOS" value={tot.nEac?tot.eacVar:null} unit={CON_UNIT} colour={conLossCol(tot.eacVar)} sub={tot.nEac?conPct(tot.eacPct)+(prevTot&&prevTot.nEac?" · was "+(prevTot.eacVar>0?"+":"")+conFmt(prevTot.eacVar):""):"needs the RTS real"}/>
-        </>)}
-        {showD&&box(CON_BG_DWG,"Analysis vs drawings",<>
-          <InvBig bg={tD} label="Drawings" value={tot.dwgAll>CON_EPS?tot.dwgAll:null} unit={CON_UNIT} sub={tot.dwgAll>CON_EPS?"quantities measured on the drawings":"type them in the WBS tab"}/>
-          <InvBig bg={tD} label="Drawings unlocked" value={tot.nDwg?tot.earnedDwg:null} unit={CON_UNIT} sub={tot.nDwg?tot.nDwg+" WBS with % and drawings":""}/>
-          <InvBig bg={tD} label={"Concrete "+(tot.nDwg?conLossWord(tot.varDwg):"loss / gain")+" vs drawings"} value={tot.nDwg?Math.abs(tot.varDwg):null} unit={CON_UNIT} colour={tot.nDwg?conLossCol(tot.varDwg):null}
-            sub={tot.nDwg?"drawings × % "+conFmt(tot.earnedDwg)+" − poured "+conFmt(tot.realDwg)+" ("+conPct(tot.varDwgPct)+")":""}/>
-          <InvBig bg={tD} label="RTS theo. on the drawings" value={tot.nPct?tot.rtsTheoD:null} unit={CON_UNIT} sub="drawings − drawings × % (budget − earned on a WBS without drawings)"/>
-          <InvBig bg={tD} label="Drawings − EOS" value={tot.eacVarDwg} unit={CON_UNIT} colour={conLossCol(tot.eacVarDwg)} sub={tot.eacVarDwg!==null?conPct(tot.eacDwgPct)+" · WBS with drawings and RTS real":"needs drawings and the RTS real"}/>
-        </>)}
-      </div>;
-    })()}
+    {showB&&<ConStdStrip s={conStdTot(rows,"b")} set="b" title="Analysis vs budget" note={rows.length+" WBS · "+label+" · poured to "+fmtDate(cur.date)+(prevTot?" · +"+conFmt(tot.realAll-prevTot.realAll)+" poured, +"+conFmt(tot.earned-prevTot.earned)+" earned since "+fmtDate(prev.date):"")}/>}
+    {showD&&<ConStdStrip s={conStdTot(rows,"d")} set="d" title="Analysis vs drawings" note={tot.nDwg?tot.nDwg+" WBS with % and drawings":""}/>}
     <ConGroupProgress gp={gp} whole={!zone&&!ql} basis={basis}/>
     {tot.nNoPct>0&&<div style={{fontSize:12,color:"#ef6c00",marginBottom:8}}>⚠ {tot.nNoPct} WBS have no progress % at this cut-off ({conFmt(tot.theoNoPct)} {CON_UNIT} budget, {conFmt(tot.realNoPct)} {CON_UNIT} poured): they are left out of the loss / gain, the remain to be spent and the EOS until a % is typed.</div>}
     {recon&&<div style={{fontSize:12,color:"#b3302a",marginBottom:8}}>⚠ Reconciliation: the pour register holds {conFmt(recon.all)} {CON_UNIT} up to {fmtDate(cur.date)}, the WBS of this cut-off {conFmt(recon.inRows)} {CON_UNIT} — {conFmt(recon.all-recon.inRows)} {CON_UNIT} are on a deleted WBS or type, or on a line without a type (Pours tab).</div>}
@@ -2532,94 +2548,65 @@ function ConCutoff({types,wbs,pours,cutoffs,saveCutoffs,zones,edit,schedIx}){
     {cur.closed&&!cur.snap&&<div style={{fontSize:12,color:"#888",marginBottom:8}}>This cut-off was closed before the figures were frozen at closing: it is still recalculated from today's data. Reopen and close it again to freeze it.</div>}
     {drift&&<div style={{fontSize:12,color:"#ef6c00",marginBottom:8}}>⚠ Figures moved since the cut-off was closed (pours or theoretical quantities edited): at closing, budget {conFmt(drift.theo)}, earned {conFmt(drift.earned)}, real {conFmt(drift.real)} {CON_UNIT}.</div>}
     {(function(){
-      // Columns grouped by analysis: common (WBS, progress, poured), vs budget (blue), vs drawings
-      // (salmon), then the RTS real typed by hand and the EOS (common to both).
-      var B=R,D=R;   // backgrounds from the classes cb / cd (con-cut CSS: zebra rows, grid lines)
-      var bS=function(o){return Object.assign({},B,o||{});},dS=function(o){return Object.assign({},D,o||{});};
+      // Standard columns (CON_STD_COLS) per analysis: vs budget (blue), vs drawings (salmon), then the
+      // explanation. The progress % and the real remain are typed in the first block shown; the
+      // previous %, the schedule % (reference) and what was unlocked since the previous cut-off sit
+      // under the progress and the earned.
       var dash=<span style={{color:"#bbb"}}>—</span>;
       var sg=function(v){return (v>0?"+":"")+conFmt(v);};
-      var nB=prev?8:7,nD=prev?7:6,nC=prev?5:4;
-      // progress / quantity unlocked since the previous cut-off: green gained, red lost, grey none
       var dCol=function(v){return v===null?"#bbb":v<-CON_EPS?"#b3302a":v>CON_EPS?"#1e6b3a":"#888";};
+      var sets=[];if(showB)sets.push("b");if(showD)sets.push("d");
+      var first=sets[0];
+      function heads(set){var cls=set==="b"?"cb":"cd",lb=conStdLabels(set);
+        return CON_STD_COLS.map(function(c,i){return <th key={set+c[0]} className={cls} style={R} title={c[2]}>{lb[i]}</th>;});}
+      function cells(r,set){
+        var s=conStd(r,set),cls=set==="b"?"cb":"cd",w=r.wbs,si=sinceOf(r),isF=set===first;
+        return CON_STD_COLS.map(function(c){var k=c[0],st=Object.assign({},R,{fontWeight:conStdBold(k)?700:undefined,color:conStdCol(s,k)||undefined});
+          if(k==="P"){
+            return <td key={set+k} className={cls} style={Object.assign({whiteSpace:"nowrap"},R)}>
+              {isF&&!ro?<ConNumCell key={cur.id+w.id+"p"} value={r.line.pct} width={58} placeholder={si.pct!==null?si.pct.toFixed(0):"—"} onCommit={function(v){commitPct(r,v);}}/>
+                :(r.hasPct?r.pct.toFixed(0)+"%":<span style={{color:"#ef6c00"}}>—</span>)}
+              {isF&&prev&&si.pct!==null&&<div style={{fontSize:10,color:"#888"}} title={"Progress at the previous cut-off ("+prevLbl+")"}>prev. {si.pct.toFixed(0)}%{si.dPct!==null&&Math.abs(si.dPct)>CON_EPS&&<b style={{color:dCol(si.dPct)}}> {(si.dPct>0?"+":"")+si.dPct.toFixed(0)} pts</b>}</div>}
+              {isF&&schedPct[w.id]!==undefined&&<div style={{fontSize:10,color:r.hasPct&&Math.abs(r.pct-schedPct[w.id])>10?"#ef6c00":"#888"}} title="Progress of the linked schedule activities — for reference only">sched. {schedPct[w.id]}%</div>}</td>;}
+          if(k==="RR"&&isF&&!ro)return <td key={set+k} className={cls} style={Object.assign({background:r.rtsMissing&&(r.hasPct||r.theo>CON_EPS)?"#fdf1e0":undefined},R)}>
+            <ConNumCell key={cur.id+w.id+"r"+typeIds.join()} value={r.adjusted?r.rtsReal:null} width={80} placeholder={r.rtsMissing?"to type":"—"}
+              title={"Remain to be spent, real: typed by hand (budget remain "+conFmt(r.rtsTheoB)+" · drawings remain "+conFmt(r.rtsTheoD)+"). ⇩ Fill RTS real copies the theoretical remain into every cell."+(r.rtsMissing?" Not typed yet: counted as 0 in the EOS.":" Empty = nothing left to pour.")} onCommit={function(v){commitRts(r,v);}}/></td>;
+          if(s.na&&k!=="R"&&k!=="P")return <td key={set+k} className={cls} style={R}>{k==="B"?<span style={{color:"#ccc"}} title="No drawings quantities typed (WBS tab)">—</span>:dash}</td>;
+          var sub=null;
+          if(k==="E"&&prev&&isF){var de=set==="b"?si.dEarned:si.dDwg;if(de!==null&&Math.abs(de)>CON_EPS)sub=<div style={{fontSize:10,fontWeight:600,color:dCol(de)}} title={"Unlocked since the previous cut-off ("+prevLbl+")"}>{sg(de)} since</div>;}
+          return <td key={set+k} className={cls} style={st}>{conStdTxt(s,k)}{sub}</td>;});
+      }
+      function totCells(set){var s=conStdTot(rows,set),cls=set==="b"?"cb":"cd";
+        return CON_STD_COLS.map(function(c){var k=c[0];
+          var sub=k==="E"&&prev&&set===first&&(set==="b"?sinceTot.n:sinceTot.nDwg)?<div style={{fontSize:10,color:dCol(set==="b"?sinceTot.earned:sinceTot.dwg)}}>{sg(set==="b"?sinceTot.earned:sinceTot.dwg)} since</div>:null;
+          return <td key={set+k} className={cls} style={Object.assign({},R,{color:conStdCol(s,k)||undefined})}>{conStdTxt(s,k)}{sub}{k==="RR"&&s.nMiss?<div style={{fontSize:10,fontWeight:400,color:"#b35c00"}}>{s.nMiss} to type</div>:null}</td>;});}
       return <div style={{overflow:"auto",maxHeight:"70vh",border:"1px solid var(--rule)",borderRadius:"var(--r-sm)"}}><table className="tbl con-cut" style={{overflow:"visible",border:"none"}}>
       <thead>
         <tr>
-          <th colSpan={nC} style={{borderBottom:"none"}}/>
-          {showB&&<th colSpan={nB} className="cb" style={{textAlign:"center",color:"var(--brand-ink,#173b63)"}}>Analysis vs budget</th>}
-          {showD&&<th colSpan={nD} className="cd" style={{textAlign:"center",color:"#8a3a1c"}}>Analysis vs drawings</th>}
-          <th colSpan={2} style={{textAlign:"center"}}>Remain &amp; forecast</th>
+          <th style={{borderBottom:"none"}}/>
+          {showB&&<th colSpan={12} className="cb" style={{textAlign:"center",color:"var(--brand-ink,#173b63)"}}>Analysis vs budget</th>}
+          {showD&&<th colSpan={12} className="cd" style={{textAlign:"center",color:"#8a3a1c"}}>Analysis vs drawings</th>}
           <th style={{borderBottom:"none"}}/>
         </tr>
-        <tr><th>WBS</th><th style={R} title="Physical progress at the cut-off date">Progress %</th>
-        {prev&&<th style={R} title={"Progress % typed at the previous cut-off ("+prevLbl+"), and the progress gained since"}>Prev. %<div style={{fontSize:9,fontWeight:400}}>{prevLbl}</div></th>}
-        <th style={R} title="Progress of the linked schedule activities at the cut-off date — for reference only, never used in the figures">Sched. % (ref.)</th>
-        <th style={R} title="Concrete poured up to the cut-off date">Poured at cut-off</th>
-        {showB&&<><th className="cb" style={B}>Budget</th><th className="cb" style={B} title="Budget × progress %">Budget unlocked</th>
-          {prev&&<th className="cb" style={B} title={"Budget unlocked now − budget unlocked at the previous cut-off ("+prevLbl+")"}>Unlocked since<div style={{fontSize:9,fontWeight:400}}>{prevLbl}</div></th>}<th className="cb" style={B} title="Poured ÷ budget, a volume ratio for reference — not a progress">Poured / budget</th>
-          <th className="cb" style={B} title="Budget × progress % − poured: < 0 loss, > 0 gain">vs budget<div style={{fontSize:9,fontWeight:400}}>gain (+) / loss (−)</div></th><th className="cb" style={B}>%</th>
-          <th className="cb" style={B} title="Budget − earned">RTS theo.</th><th className="cb" style={B} title="Budget − EOS">Budget − EOS</th></>}
-        {showD&&<><th className="cd" style={D} title="Quantities measured on the drawings (WBS tab › Drawings)">Drawings</th><th className="cd" style={D} title="Drawings × progress %">Drawings unlocked</th>
-          {prev&&<th className="cd" style={D} title={"Drawings unlocked now − drawings unlocked at the previous cut-off ("+prevLbl+")"}>Unlocked since<div style={{fontSize:9,fontWeight:400}}>{prevLbl}</div></th>}
-          <th className="cd" style={D} title="Drawings × progress % − poured: < 0 loss, > 0 gain. Only on the WBS with drawings quantities.">vs drawings<div style={{fontSize:9,fontWeight:400}}>gain (+) / loss (−)</div></th><th className="cd" style={D}>%</th>
-          <th className="cd" style={D} title="Drawings − drawings × progress % (budget − earned, in grey, where the WBS has no drawings quantities)">RTS theo.</th><th className="cd" style={D} title="Drawings − EOS quantities">Drawings − EOS</th></>}
-        <th style={R} title="Remain to be spent, real: typed by hand. ⇩ Fill RTS real copies the RTS theo. into every cell.">RTS real</th>
-        <th style={R} title="Poured + RTS real">EOS</th>
+        <tr><th>WBS</th>{sets.map(function(st){return heads(st);})}
         <th style={{minWidth:200}} title="Why this WBS shows a loss, a gain, an overrun… Shared with everyone, printed and exported. Can be written after the cut-off is closed.">EXPLANATION</th></tr></thead>
       <tbody>{rows.map(function(r){
         var w=r.wbs;
-        var mismatch=r.hasPct&&r.realPct!==null&&Math.abs(r.realPct-r.pct)>25;
-        var si=sinceOf(r);
         return <tr key={w.id}>
           <td><b>{w.code}</b> {w.name}{w.done&&<span style={{fontSize:10,color:"#1e6b3a"}}> · complete</span>}
             {w.done&&r.hasPct&&r.pct<100&&<div style={{fontSize:10,color:"#ef6c00"}}>marked complete but below 100%</div>}</td>
-          <td style={Object.assign({whiteSpace:"nowrap"},R)}>{ro?(r.hasPct?r.pct.toFixed(0)+"%":<span style={{color:"#ef6c00"}}>—</span>)
-            :<ConNumCell key={cur.id+w.id+"p"} value={r.line.pct} width={58} placeholder={si.pct!==null?si.pct.toFixed(0):"—"} onCommit={function(v){commitPct(r,v);}}/>}</td>
-          {prev&&<td style={Object.assign({whiteSpace:"nowrap",fontSize:12,color:"#888"},R)}>{si.pct===null?<span style={{color:"#ccc"}}>—</span>:si.pct.toFixed(0)+"%"}
-            {si.dPct!==null&&Math.abs(si.dPct)>CON_EPS&&<div style={{fontSize:10,fontWeight:700,color:dCol(si.dPct)}}>{(si.dPct>0?"+":"")+si.dPct.toFixed(0)+" pts"}</div>}</td>}
-          <td style={Object.assign({fontSize:12},R)}>{schedPct[w.id]===undefined?<span style={{color:"#ccc"}}>{(w.schedLinks||[]).length?"—":""}</span>
-            :<span style={{color:r.hasPct&&Math.abs(r.pct-schedPct[w.id])>10?"#ef6c00":"#888"}} title="Schedule progress, for reference only">{schedPct[w.id]}%</span>}</td>
-          <td style={R}>{conFmt(r.real)}</td>
-          {showB&&<>
-            <td className="cb" style={B}>{conFmt(r.theo)}</td>
-            <td className="cb" style={B}>{r.hasPct?conFmt(r.earned):dash}</td>
-            {prev&&<td className="cb" style={bS({fontWeight:600,color:dCol(si.dEarned)})}>{si.dEarned===null?dash:sg(si.dEarned)}</td>}
-            <td className="cb" style={bS({color:mismatch?"#ef6c00":"#888",fontSize:12})} title={mismatch?"Volume progress far from the physical progress: check the % or the pours":""}>{r.realPct===null?"—":r.realPct.toFixed(0)+"%"}</td>
-            <td className="cb" style={bS({fontWeight:700,color:r.hasPct?conLossCol(r.variance):"#bbb"})}>{r.hasPct?sg(r.variance):"—"}</td>
-            <td className="cb" style={bS({color:r.hasPct?conLossCol(r.variance):"#bbb"})}>{r.hasPct?conPct(r.varPct):""}</td>
-            <td className="cb" style={B}>{r.hasPct?conFmt(r.rtsTheoB):dash}</td>
-            <td className="cb" style={bS({fontWeight:700,color:conLossCol(r.eacVar)})}>{r.eacVar!==null?<>{sg(r.eacVar)}<div style={{fontSize:10,fontWeight:400}}>{conPct(r.eacPct)}</div></>:dash}</td>
-          </>}
-          {showD&&<>
-            <td className="cd" style={dS({color:"#555"})} title={r.hasDwg?"Budget − drawings: "+sg(r.theo-r.dwg):"No drawings quantities typed"}>{r.hasDwg?conFmt(r.dwg):<span style={{color:"#ccc"}}>—</span>}</td>
-            <td className="cd" style={D}>{r.hasPct&&r.hasDwg?conFmt(r.earnedDwg):dash}</td>
-            {prev&&<td className="cd" style={dS({fontWeight:600,color:dCol(si.dDwg)})}>{si.dDwg===null?dash:sg(si.dDwg)}</td>}
-            <td className="cd" style={dS({fontWeight:700,color:r.varDwg!==null?conLossCol(r.varDwg):"#bbb"})}>{r.varDwg!==null?sg(r.varDwg):"—"}</td>
-            <td className="cd" style={dS({color:r.varDwg!==null?conLossCol(r.varDwg):"#bbb"})}>{r.varDwg!==null?conPct(r.varDwgPct):""}</td>
-            <td className="cd" style={dS(!r.rtsDwgAny?{color:"#999",fontStyle:"italic"}:null)} title={!r.rtsDwgAny?"No drawings quantities on this WBS: budget − earned":"Drawings − drawings × progress % (only the types on the drawings)"}>{r.hasPct?conFmt(r.rtsTheoD):dash}</td>
-            <td className="cd" style={dS({fontWeight:700,color:conLossCol(r.eacVarDwg)})}>{r.eacVarDwg!==null?<>{sg(r.eacVarDwg)}<div style={{fontSize:10,fontWeight:400}}>{conPct(r.eacDwgPct)}</div></>:dash}</td>
-          </>}
-          <td style={Object.assign({background:r.hasPct&&r.rtsMissing?"#fdf1e0":undefined},R)}>{ro?<span>{r.rtsMissing?<span style={{color:"#b35c00"}}>not typed</span>:r.adjusted?conFmt(r.rtsReal):dash}</span>
-            :<ConNumCell key={cur.id+w.id+"r"+typeIds.join()} value={r.adjusted?r.rtsReal:null} width={80} placeholder={r.rtsMissing?"to type":"—"}
-              title={"Remain to be spent, real: typed by hand (RTS theo.: budget "+conFmt(r.rtsTheoB)+" · drawings "+conFmt(r.rtsTheoD)+"). ⇩ Fill RTS real copies the RTS theo. into every cell."+(r.rtsMissing?" Not typed yet: counted as 0 in the EOS.":" Empty = nothing left to pour.")} onCommit={function(v){commitRts(r,v);}}/>}</td>
-          <td style={Object.assign({fontWeight:600},R)}>{conFmt(r.eac)}</td>
+          {sets.map(function(st){return cells(r,st);})}
           <td style={{verticalAlign:"top"}}><ConExplCell key={cur.id+w.id+"x"} value={(conCutoffLine(cur,w.id)||{}).note||""} ro={!edit}
             onCommit={function(v){if(blockIfReadOnly())return;setLine(w.id,{note:v||undefined});}}/></td>
         </tr>;
       })}
       </tbody><tfoot><tr style={{fontWeight:700}}><td>Total — {rows.length} WBS ({tot.nPct} with %{tot.nDwg?", "+tot.nDwg+" with drawings":""})</td>
-        <td style={R}>{tot.pct===null?"—":tot.pct.toFixed(1)+"%"}</td>{prev&&<td style={Object.assign({fontSize:12,color:"#888"},R)}>{prevTot&&prevTot.pct!==null?prevTot.pct.toFixed(1)+"%":"—"}</td>}<td/><td style={R}>{conFmt(tot.realAll)}</td>
-        {showB&&<><td className="cb" style={B}>{conFmt(tot.theoAll)}</td><td className="cb" style={B}>{conFmt(tot.earned)}</td>{prev&&<td className="cb" style={bS({color:dCol(sinceTot.n?sinceTot.earned:null)})}>{sinceTot.n?sg(sinceTot.earned):"—"}</td>}<td className="cb" style={B}>{tot.theoAll>CON_EPS?(tot.realAll/tot.theoAll*100).toFixed(0)+"%":"—"}</td>
-          <td className="cb" style={bS({color:conLossCol(tot.variance)})}>{tot.nPct?sg(tot.variance):"—"}</td><td className="cb" style={bS({color:conLossCol(tot.variance)})}>{tot.nPct?conPct(tot.varPct):""}</td>
-          <td className="cb" style={B}>{conFmt(tot.rtsTheoB)}</td><td className="cb" style={bS({color:conLossCol(tot.eacVar)})}>{tot.eacVar!==null?<>{sg(tot.eacVar)} <span style={{fontWeight:400,fontSize:11}}>{conPct(tot.eacPct)}</span></>:"—"}</td></>}
-        {showD&&<><td className="cd" style={D}>{tot.dwgAll>CON_EPS?conFmt(tot.dwgAll):"—"}</td><td className="cd" style={D}>{tot.nDwg?conFmt(tot.earnedDwg):"—"}</td>{prev&&<td className="cd" style={dS({color:dCol(sinceTot.nDwg?sinceTot.dwg:null)})}>{sinceTot.nDwg?sg(sinceTot.dwg):"—"}</td>}
-          <td className="cd" style={dS({color:conLossCol(tot.varDwg)})}>{tot.nDwg?sg(tot.varDwg):"—"}</td><td className="cd" style={dS({color:conLossCol(tot.varDwg)})}>{tot.nDwg?conPct(tot.varDwgPct):""}</td>
-          <td className="cd" style={D}>{conFmt(tot.rtsTheoD)}</td><td className="cd" style={dS({color:conLossCol(tot.eacVarDwg)})}>{tot.eacVarDwg!==null?<>{sg(tot.eacVarDwg)} <span style={{fontWeight:400,fontSize:11}}>{conPct(tot.eacDwgPct)}</span></>:"—"}</td></>}
-        <td style={R}>{conFmt(tot.rtsReal)}</td><td style={R}>{tot.eac===null?"—":conFmt(tot.eac)}</td><td/></tr>
+        {sets.map(function(st){return totCells(st);})}<td/></tr>
       </tfoot></table></div>;
     })()}
     <div style={{fontSize:11,color:"#888",marginTop:8}}>
-      Only the progress % typed here counts: nothing is filled in automatically, and a WBS without a % is left out of the loss / gain, the RTS and the EOS. Earned = budget × progress %. Poured = concrete poured up to {fmtDate(cur.date)}; gain (+) / loss (−) vs budget = earned − poured. Vs drawings = poured − drawings quantities × the same progress %, on the WBS whose drawings quantities are typed (WBS tab › Drawings); Drawings − EOS = Drawings − EOS quantities. RTS = remain to be spent: theoretical = on the basis chosen above — budget − earned, or drawings − drawings × progress % (budget − earned on a WBS without drawings quantities); real = typed by hand only (⇩ Fill RTS real copies the theoretical one into every cell, then change the ones you want); a WBS without its RTS real has no EOS.
-      {!typeId&&" With all types shown, a typed RTS real is shared over the WBS's types pro rata; pick a type to adjust it type by type."} EOS = real + RTS real.
+      Only the progress % typed here counts: nothing is filled in automatically; a WBS without a % has no earned and no loss / gain. Columns, the same in every view: budget · progress % · earned (budget × %) · poured up to {fmtDate(cur.date)} · loss / gain (earned − poured) · % · budget remain (budget − earned) · real remain (RTS real, typed by hand — ⇩ Fill RTS real copies the budget or drawings remain into every cell) · var on the remain (budget remain − real remain) · EOS total (poured + real remain) · var EOS (budget − EOS) · % var. Against the drawings, the drawings quantities take the place of the budget (WBS with drawings only). A loss is negative (red).
+      {!typeId&&" With all types shown, a typed real remain is shared over the WBS's types pro rata; pick a type to adjust it type by type."}
     </div>
     <div className="fg" style={{marginTop:10,maxWidth:700}}><label>Cut-off note</label>
       <textarea rows={2} disabled={ro} defaultValue={cur.note||""} key={cur.id} onBlur={function(e){if(e.target.value!==(cur.note||""))setCur({note:e.target.value});}}/></div>
@@ -2651,62 +2638,62 @@ function ConCutoffNew({cutoffs,wbs,onCreate,onClose}){
 }
 function conCutoffReport(c,prev,rows,tot,prevTot,label,gp){
   var E=esc;
-  var td=function(v,b,col){return'<td style="text-align:right;'+(b?"font-weight:700;":"")+(col?"color:"+col+";":"")+'">'+v+"</td>";};
-  var sg=function(v){return(v>0?"+":"")+conFmt(v);};
-  // Same grouping as the screen: common, vs budget (blue), vs drawings (salmon), RTS real + EOS.
-  var bs=conRtsBasis(c),shB=bs!=="dwg",shD=bs!=="budget";
-  var tdc=function(bg,v,b,col){return'<td style="text-align:right;background:'+bg+';'+(b?"font-weight:700;":"")+(col?"color:"+col+";":"")+'">'+v+"</td>";};
-  var body=rows.map(function(r,i){
-    // zebra rows: one tone darker every other line, in each block, to read a line across
-    var ev=i%2===1,cN=ev?"#f3f1ec":"#fff";
-    var tB=function(v,b,col){return tdc(ev?"#dae6f7":"#ecf2fc",v,b,col);},tD=function(v,b,col){return tdc(ev?"#f8dccf":"#fdeee7",v,b,col);};
-    var td=function(v,b,col){return tdc(cN,v,b,col);};
-    var h=r.hasPct,vd=r.varDwg!==null;
-    return"<tr><td style=\"background:"+cN+"\"><b>"+E(r.wbs.code)+"</b> "+E(r.wbs.name)+"</td>"+td(h?r.pct.toFixed(0)+"%":"—")+td(conFmt(r.real))
-      +(shB?tB(conFmt(r.theo))+tB(h?conFmt(r.earned):"—")+tB(h?sg(r.variance):"—",true,h?conLossCol(r.variance):null)+tB(h?conPct(r.varPct):"")+tB(h?conFmt(r.rtsTheoB):"—")+tB(r.eacVar!==null?sg(r.eacVar):"—",true,conLossCol(r.eacVar)):"")
-      +(shD?tD(r.hasDwg?conFmt(r.dwg):"—")+tD(h&&r.hasDwg?conFmt(r.earnedDwg):"—")+tD(vd?sg(r.varDwg):"—",true,vd?conLossCol(r.varDwg):null)+tD(vd?conPct(r.varDwgPct):"")+tD(h?conFmt(r.rtsTheoD):"—")+tD(r.eacVarDwg!==null?sg(r.eacVarDwg):"—",true,conLossCol(r.eacVarDwg)):"")
-      +td(r.rtsMissing?"not typed":r.adjusted?conFmt(r.rtsReal):"—")+td(conFmt(r.eac),true)+'<td style="background:'+cN+';font-size:9px;white-space:pre-wrap;max-width:200px">'+E((conCutoffLine(c,r.wbs.id)||{}).note||"")+"</td></tr>";
-  }).join("");
-  var thB=function(x){return'<th style="background:#d6e3f6">'+x+"</th>";},thD=function(x){return'<th style="background:#f9d6c8">'+x+"</th>";};
-  var head="<tr><th colspan=\"3\"></th>"+(shB?'<th colspan="6" style="background:#d6e3f6">Analysis vs budget</th>':"")+(shD?'<th colspan="6" style="background:#f9d6c8">Analysis vs drawings</th>':"")+'<th colspan="2">Remain &amp; forecast</th><th></th></tr>'
-    +"<tr><th>WBS</th><th>Progress</th><th>Poured</th>"+(shB?["Budget","Earned","vs budget","%","RTS theo.","Budget − EOS"].map(thB).join(""):"")+(shD?["Drawings","Drawings × %","vs drawings","%","RTS theo.","Drawings − EOS"].map(thD).join(""):"")+"<th>RTS real</th><th>EOS</th><th>Explanation</th></tr>";
-  var html="<h1>Concrete — cut-off cost control</h1><div class=\"sub\">Riviera Tower · cut-off "+E(fmtDate(c.date))+(c.label?" ("+E(c.label)+")":"")+" · "+E(label)+(c.closed?" · closed":" · open (provisional)")+"</div>"
-    +(gp&&gp.groups.length?"<h2>Progress per group ("+CON_UNIT+") — progress of the WBS applied to the total budget and drawings</h2><table><tr><th>Group</th><th>Measured qty</th><th>Progress</th><th>Budget</th><th>Budget unlocked</th><th>Poured</th><th>vs budget</th><th>Drawings</th><th>vs drawings</th><th>RTS</th><th>EOS</th></tr>"
-      +gp.groups.concat(gp.groups.length>1?[gp.total]:[]).map(function(g){var tot_=g.key==="total";
-        return"<tr"+(tot_?" style=\"font-weight:700\"":"")+"><td><b>"+E(g.label)+"</b>"+(tot_?"":"<div style=\"font-size:9px;color:#888\">"+E(g.names.join(", "))+"</div>")+"</td>"
-          +td(tot_?"":g.basis?conFmt(g.basisQty)+" ("+g.basis+")":"—")+td(g.pct===null?"—":(g.pct*100).toFixed(1)+"%"+(!tot_&&g.nNoPct?" · "+g.nNoPct+" at 0%":""))+td(conFmt(g.budget)+(g.budMan?" *":""))
-          +td(g.budgetEarned===null?"—":conFmt(g.budgetEarned))+td(conFmt(g.poured))+td(g.variance===null?"—":sg(g.variance)+(g.varPct===null?"":" ("+conPct(g.varPct)+")"),true,g.variance===null?null:conLossCol(g.variance))
-          +td(g.dwg>CON_EPS?conFmt(g.dwg)+(g.dwgMan?" *":""):"—")+td(g.varDwg===null||g.varDwg===undefined?"—":sg(g.varDwg),true,g.varDwg===null||g.varDwg===undefined?null:conLossCol(g.varDwg))+td(g.rts===null?"—":conFmt(g.rts))+td(g.eac===null?"—":conFmt(g.eac)+" ("+sg(g.eacVar)+")",false,g.eac===null?null:conLossCol(g.eacVar))+"</tr>";}).join("")
-      +"</table><div style=\"font-size:10px;color:#8b8578\">Lean concrete apart from the other concretes. Progress = Σ (quantity × progress % of each WBS) ÷ Σ quantities — quantity = drawings, or budget when a WBS has no drawings; WBS without a % at 0%. Applied to the group's total budget and drawings (* = project total typed by hand).</div>":"")
-    +"<h2>Summary ("+CON_UNIT+") — WBS with a progress % ("+tot.nPct+" of "+tot.n+")</h2><table><tr><th>Budget</th><th>Earned</th><th>Poured</th><th>Gain (+) / loss (−) vs budget</th><th>RTS theo.</th><th>RTS real</th><th>EOS</th><th>Budget − EOS</th></tr><tr>"
-    +td(conFmt(tot.theo))+td(conFmt(tot.earned))+td(conFmt(tot.real))+td(sg(tot.variance)+" ("+conPct(tot.varPct)+")",true,conLossCol(tot.variance))+td(conFmt(tot.rtsTheo))+td(conFmt(tot.rtsReal))+td(conFmt(tot.eac))+td(sg(tot.eacVar)+" ("+conPct(tot.eacPct)+")",true,conLossCol(tot.eacVar))+"</tr>"
-    +(prevTot?"<tr><td colspan=\"8\" style=\"font-size:11px;color:#555\">Since "+E(fmtDate(prev.date))+": earned +"+conFmt(tot.earned-prevTot.earned)+", poured (all WBS) +"+conFmt(tot.realAll-prevTot.realAll)+"</td></tr>":"")+"</table>"
-    +(tot.nDwg?"<h2>Against the drawings ("+CON_UNIT+") — WBS with a progress % and drawings quantities ("+tot.nDwg+")</h2><table><tr><th>Budget</th><th>Drawings</th><th>Budget − drawings</th><th>Drawings × %</th><th>Poured</th><th>Gain (+) / loss (−) vs drawings</th><th>EOS</th><th>Drawings − EOS</th></tr><tr>"
-      +td(conFmt(tot.theoDwg))+td(conFmt(tot.dwg))+td(sg(tot.theoDwg-tot.dwg),false,conLossCol(tot.theoDwg-tot.dwg))+td(conFmt(tot.earnedDwg))+td(conFmt(tot.realDwg))+td(sg(tot.varDwg)+" ("+conPct(tot.varDwgPct)+")",true,conLossCol(tot.varDwg))+td(conFmt(tot.eacDwg))+td(sg(tot.eacVarDwg)+" ("+conPct(tot.eacDwgPct)+")",true,conLossCol(tot.eacVarDwg))+"</tr></table>":"")
-    +(tot.nNoPct?"<div style=\"font-size:11px;color:#b45309\">"+tot.nNoPct+" WBS without progress % ("+conFmt(tot.theoNoPct)+" budget, "+conFmt(tot.realNoPct)+" poured) are not measured.</div>":"")
-    +"<h2>Per WBS</h2><table style=\"border-collapse:collapse\" class=\"con-grid\"><thead>"+head+"</thead><tbody>"+body+"</tbody></table><style>.con-grid th,.con-grid td{border:1px solid #c9c2b2}.con-grid thead{display:table-header-group}</style>"
+  // Same columns as the screen (CON_STD_COLS): one block of 12 per analysis shown, blue = vs budget,
+  // salmon = vs drawings; zebra rows and grid lines; the header repeats on every page.
+  var bs=conRtsBasis(c),sets=bs==="both"?["b","d"]:[bs==="dwg"?"d":"b"];
+  var hb={b:"#d6e3f6",d:"#f9d6c8"},cb={b:["#ecf2fc","#dae6f7"],d:["#fdeee7","#f8dccf"]};
+  function head(lead,first,tail){
+    return "<tr>"+(lead?'<th colspan="'+lead+'"></th>':"")+sets.map(function(s){return'<th colspan="12" style="background:'+hb[s]+'">'+(s==="d"?"Analysis vs drawings":"Analysis vs budget")+"</th>";}).join("")+(tail?'<th colspan="'+tail+'"></th>':"")+"</tr>"
+      +"<tr>"+first+sets.map(function(s){return conStdLabels(s).map(function(l){return'<th style="background:'+hb[s]+'">'+E(l)+"</th>";}).join("");}).join("")+(tail?"<th>Explanation</th>":"")+"</tr>";}
+  function cells(per,ev){return sets.map(function(set){var s=per(set),bg=cb[set][ev?1:0];
+    return CON_STD_COLS.map(function(col){var k=col[0],cl=conStdCol(s,k);
+      return'<td style="text-align:right;background:'+bg+';'+(conStdBold(k)?"font-weight:700;":"")+(cl?"color:"+cl+";":"")+'">'+E(conStdTxt(s,k))+"</td>";}).join("");}).join("");}
+  var grid="<style>.con-grid{border-collapse:collapse}.con-grid th,.con-grid td{border:1px solid #c9c2b2}.con-grid thead{display:table-header-group}</style>";
+  var body=rows.map(function(r,i){var ev=i%2===1,cN=ev?"#f3f1ec":"#fff";
+    return'<tr><td style="background:'+cN+'"><b>'+E(r.wbs.code)+"</b> "+E(r.wbs.name)+"</td>"+cells(function(s){return conStd(r,s);},ev)
+      +'<td style="background:'+cN+';font-size:9px;white-space:pre-wrap;max-width:200px">'+E((conCutoffLine(c,r.wbs.id)||{}).note||"")+"</td></tr>";}).join("");
+  var grp="";
+  if(gp&&gp.groups.length){
+    var gl=gp.groups.concat(gp.groups.length>1?[gp.total]:[]);
+    grp="<h2>Progress per group ("+CON_UNIT+") — progress of the WBS applied to the total budget and drawings</h2><table class=\"con-grid\"><thead>"+head(1,"<th>Group</th>",0)+"</thead><tbody>"
+      +gl.map(function(g,i){var t_=g.key==="total";return"<tr"+(t_?' style="font-weight:700"':"")+"><td><b>"+E(g.label)+"</b>"+(t_?"":'<div style="font-size:9px;color:#888">'+E(g.names.join(", "))+(g.nNoPct?" · "+g.nNoPct+" WBS at 0%":"")+"</div>")+"</td>"
+        +cells(function(s){return s==="d"?g.stdD:g.stdB;},i%2===1)+"</tr>";}).join("")
+      +"</tbody></table><div style=\"font-size:10px;color:#8b8578\">Lean concrete apart from the other concretes. Progress = Σ (quantity × progress % of each WBS) ÷ Σ quantities — quantity = drawings, or budget when a WBS has no drawings; WBS without a % at 0%. Applied to the group's total budget and drawings. Real remain = RTS real typed on the WBS.</div>";
+  }
+  var html="<h1>Concrete — cut-off cost control</h1><div class=\"sub\">Riviera Tower · cut-off "+E(fmtDate(c.date))+(c.label?" ("+E(c.label)+")":"")+" · "+E(label)+(c.closed?" · closed":" · open (provisional)")+"</div>"+grid
+    +"<h2>Summary ("+CON_UNIT+") — "+tot.n+" WBS, "+tot.nPct+" with a progress %</h2><table class=\"con-grid\"><thead>"+head(1,"<th></th>",0)+"</thead><tbody><tr style=\"font-weight:700\"><td>Total</td>"+cells(function(s){return conStdTot(rows,s);},false)+"</tr>"
+    +(prevTot?"<tr><td colspan=\""+(1+12*sets.length)+"\" style=\"font-size:11px;color:#555\">Since "+E(fmtDate(prev.date))+": earned +"+conFmt(tot.earned-prevTot.earned)+", poured (all WBS) +"+conFmt(tot.realAll-prevTot.realAll)+"</td></tr>":"")+"</tbody></table>"
+    +grp
+    +(tot.nNoPct?"<div style=\"font-size:11px;color:#b45309\">"+tot.nNoPct+" WBS without progress % ("+conFmt(tot.theoNoPct)+" budget, "+conFmt(tot.realNoPct)+" poured): no earned, no loss / gain.</div>":"")
+    +"<h2>Per WBS</h2><table class=\"con-grid\"><thead>"+head(1,"<th>WBS</th>",1)+"</thead><tbody>"+body+"</tbody></table>"
     +(c.note?"<h2>Note</h2><div>"+E(c.note)+"</div>":"")
-    +"<div style=\"font-size:10px;color:#8b8578\">Progress % typed by hand only. Earned = budget × progress %. Poured = pours up to the cut-off date. Gain (+) / loss (−) vs budget = earned − poured; vs drawings = drawings quantities × progress % − poured (WBS with drawings quantities only). RTS theo. on the "+(conRtsBasis(c)==="dwg"?"drawings (drawings − drawings × progress %; budget − earned without drawings)":"budget (budget − earned)")+"; RTS real typed by hand. EOS = poured + RTS real (only the WBS whose RTS real is typed). EOS = poured + RTS real.</div>";
+    +"<div style=\"font-size:10px;color:#8b8578\">Progress % typed by hand only. Earned = budget × progress %. Poured = pours up to the cut-off date. Loss / gain = earned − poured. Budget remain = budget − earned. Real remain = RTS real typed by hand (to type = not typed, counted 0). Var on the remain = budget remain − real remain. EOS total = poured + real remain. Var EOS = budget − EOS; % var = var EOS ÷ budget. Against the drawings, the drawings quantities take the place of the budget (WBS with drawings quantities only). A loss is negative.</div>";
   openReport("CONCRETE CUT-OFF - "+c.date,html);
 }
 function conCutoffXlsx(c,types,wbs,pours,gp){
   if(!window.XLSX||!window.XLSX.utils||!window.XLSX.writeFile){safeAlert("The Excel library is not loaded.");return;}
   var st=conSortTypes(types),allIds=types.map(function(t){return t.id;});
   var r2=function(v){return Math.round(v*100)/100;};
-  var rows=conCutoffRows(c,wbs,pours,allIds);
-  var h=function(r,v){return r.hasPct?r2(v):"";};
   var n2=function(v){return v===null||v===undefined?"":r2(v);};
-  var sum=rows.map(function(r){return{"Code":r.wbs.code,"Description":r.wbs.name,"Zone":r.wbs.zone,"Budget":r2(r.theo),"Drawings":r.hasDwg?r2(r.dwg):"","Budget − drawings":r.hasDwg?r2(r.theo-r.dwg):"","Progress %":r.hasPct?r.pct:"","Earned":h(r,r.earned),"Poured":r2(r.real),
-    "Gain(+)/loss(-) vs budget":h(r,r.variance),"% vs budget":r.varPct===null?"":r2(r.varPct),"Drawings × %":r.varDwg!==null?r2(r.earnedDwg):"","Gain(+)/loss(-) vs drawings":n2(r.varDwg),"% vs drawings":n2(r.varDwgPct),
-    "RTS theo. (budget)":h(r,r.rtsTheoB),"RTS theo. (drawings)":h(r,r.rtsTheoD),"RTS real":r.adjusted?r2(r.rtsReal):"","EOS":r2(r.eac),"Budget − EOS":r2(r.eacVar),"Drawings − EOS":n2(r.eacVarDwg),"Explanation":(conCutoffLine(c,r.wbs.id)||{}).note||"","Budget comment":r.wbs.theoNote||""};});
+  var rows=conCutoffRows(c,wbs,pours,allIds);
+  // the standard columns, vs budget then vs drawings ("Dwg ·" prefix)
+  function std(o,s,pre,set){if(s.na)return o;var lb=conStdLabels(set);CON_STD_COLS.forEach(function(col,i){var k=col[0],v=s[k];o[pre+lb[i]]=k==="RR"&&s.rrMissing?"to type":n2(v);});return o;}
+  var sum=rows.map(function(r){var o={"Code":r.wbs.code,"Description":r.wbs.name,"Zone":r.wbs.zone};
+    std(o,conStd(r,"b"),"","b");std(o,conStd(r,"d"),"Dwg · ","d");
+    o["Explanation"]=(conCutoffLine(c,r.wbs.id)||{}).note||"";o["Budget comment"]=r.wbs.theoNote||"";return o;});
+  var tb={"Code":"TOTAL","Description":"","Zone":""};std(tb,conStdTot(rows,"b"),"","b");std(tb,conStdTot(rows,"d"),"Dwg · ","d");sum.push(tb);
   var det=[];
   rows.forEach(function(r){st.forEach(function(t){var b=r.byType[t.id];if(!b||(b.theo<=CON_EPS&&b.real<=CON_EPS&&b.dwg<=CON_EPS))return;
-    det.push({"Code":r.wbs.code,"Type":t.name,"Budget":r2(b.theo),"Drawings":b.dwg>CON_EPS?r2(b.dwg):"","Progress %":r.hasPct?r.pct:"","Earned":h(r,b.earned),"Poured":r2(b.real),"Gain(+)/loss(-) vs budget":h(r,b.earned-b.real),"Gain(+)/loss(-) vs drawings":r.hasPct&&b.dwg>CON_EPS?r2(b.earnedDwg-b.real):"","RTS theo. (budget)":h(r,b.rtsTheoB),"RTS theo. (drawings)":h(r,b.rtsTheoD),"RTS real":b.adjusted?r2(b.rtsReal):"","EOS":r2(b.real+(b.rtsReal||0)),"Budget − EOS":r2(b.theo-b.real-(b.rtsReal||0))});});});
+    var h=r.hasPct,rr=b.adjusted?b.rtsReal:null,eos=b.real+(b.rtsReal||0);
+    det.push({"Code":r.wbs.code,"Type":t.name,"Budget":r2(b.theo),"Progress %":h?r.pct:"","Earned":h?r2(b.earned):"","Poured":r2(b.real),"Loss / gain":h?r2(b.earned-b.real):"","%":h&&b.earned>CON_EPS?r2((b.earned-b.real)/b.earned*100):"",
+      "Budget remain":h?r2(b.theo-b.earned):"","Real remain":rr===null?"":r2(rr),"Var on the remain":h&&rr!==null?r2(b.theo-b.earned-rr):"","EOS total":r2(eos),"Var EOS":r2(b.theo-eos),"% var":b.theo>CON_EPS?r2((b.theo-eos)/b.theo*100):"",
+      "Drawings":b.dwg>CON_EPS?r2(b.dwg):""});});});
   var wb=window.XLSX.utils.book_new();
   window.XLSX.utils.book_append_sheet(wb,window.XLSX.utils.json_to_sheet(sum),"Per WBS");
   window.XLSX.utils.book_append_sheet(wb,window.XLSX.utils.json_to_sheet(det),"Per WBS and type");
-  if(gp&&gp.groups.length){var n2=function(v){return v===null||v===undefined?"":r2(v);};
-    window.XLSX.utils.book_append_sheet(wb,window.XLSX.utils.json_to_sheet(gp.groups.concat(gp.groups.length>1?[gp.total]:[]).map(function(g){return{"Group":g.label,"Types":(g.names||[]).join(", "),"Measured on":g.basis||"","Measured qty":n2(g.basisQty),"Done":n2(g.basisEarned),"Progress %":g.pct===null?"":r2(g.pct*100),"Items at 0%":g.nNoPct||"","Budget":r2(g.budget),"Budget typed by hand":g.budMan?"Y":"","Budget unlocked":n2(g.budgetEarned),"Poured":r2(g.poured),"Gain(+)/loss(-) vs budget":n2(g.variance),"% vs budget":n2(g.varPct),"Drawings":r2(g.dwg),"Gain(+)/loss(-) vs drawings":n2(g.varDwg),"RTS":n2(g.rts),"EOS":n2(g.eac),"Budget − EOS":n2(g.eacVar)};})),"Per group");}
+  if(gp&&gp.groups.length){
+    window.XLSX.utils.book_append_sheet(wb,window.XLSX.utils.json_to_sheet(gp.groups.concat(gp.groups.length>1?[gp.total]:[]).map(function(g){
+      var o={"Group":g.label,"Types":(g.names||[]).join(", "),"Measured on":g.basis||"","WBS at 0%":g.nNoPct||""};std(o,g.stdB||{na:true},"","b");std(o,g.stdD||{na:true},"Dwg · ","d");return o;})),"Per group");}
   window.XLSX.writeFile(wb,"Concrete cut-off "+c.date+".xlsx");
 }
 // A split moves a WBS's quantities to new lines. In CLOSED cut-offs the new lines keep the % that
