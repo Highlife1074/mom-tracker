@@ -484,7 +484,8 @@ function mpMM(h,hyp){return h===null||h===undefined||!isFinite(h)||!hyp||!(hyp.h
 function mpMMTxt(h,hyp){var v=mpMM(h,hyp);return v===null?"":"≈ "+invFmt(v,1)+" man-months";}
 // Men left: what remains, in men over the remaining period. Period = the months typed in the
 // hypotheses, else from the week after the cut-off (or today) to the budget end (else the plan end).
-// Budget left = budget − spent to date (what can still be paid); remaining planned = plan after the cut-off.
+// Men left = budget left (budget − spent to date, what can still be paid) ÷ h per man-month ÷ months;
+// without a budget, the remaining planned (plan after the cut-off) is used instead.
 function mpMenLeft(t,hyp,bRec){
   var from=t.cutoff?addCalDays(t.cutoff,7):today();
   var end=bRec&&bRec.end?bRec.end:(t.planEnd?addCalDays(t.planEnd,6):(t.end?addCalDays(t.end,6):""));
@@ -492,7 +493,10 @@ function mpMenLeft(t,hyp,bRec){
   var months=hyp.months||hint;
   var bLeft=t.hasBgt?t.bgt-t.real:null,pLeft=t.remaining;
   function men(h){return h===null||h===undefined||!months||!(hyp.hpm>0)?null:h/hyp.hpm/months;}
-  return {months:months,typed:!!hyp.months,hint:hint,from:from,end:end,bLeft:bLeft,pLeft:pLeft,menB:men(bLeft),menP:men(pLeft)};
+  var src=bLeft!==null?bLeft:pLeft;
+  return {months:months,typed:!!hyp.months,hint:hint,from:from,end:end,bLeft:bLeft,pLeft:pLeft,menB:men(bLeft),menP:men(pLeft),
+    // the men left come from the budget left (budget − spent); without a budget, from the remaining planned
+    src:src,srcLbl:bLeft!==null?"budget left":"remaining planned",men:men(src)};
 }
 // A tile in hours with its man-months underneath.
 function MpBig(p){
@@ -520,8 +524,8 @@ function MpManMonths({t,hyp,rate,bRec,meta,saveMeta,can}){
   var ml=mpMenLeft(t,hyp,bRec),monthsHint=ml.hint;
   // [label, hours, note, men over the remaining period?, highlight]
   var lines=[
-    ["⏳ Remaining to spend (planned)",t.remaining,"planned after the cut-off — the men left come from here",true,true],
-    ["Budget left (budget − spent)",t.hasBgt?t.bgt-t.real:null,"for comparison",true],
+    ["Budget left (budget − spent)",t.hasBgt?t.bgt-t.real:null,"budget − spent to date — the men left come from here",true,t.hasBgt],
+    ["⏳ Remaining to spend (planned)",t.remaining,t.hasBgt?"planned after the cut-off, for comparison":"planned after the cut-off — no budget: the men left come from here",true,!t.hasBgt],
     ["Spent to date",t.real,t.cutoff?"real hours up to W"+mpIsoWeek(t.cutoff):"no real hours yet"],
     ["Forecast at completion",t.eac,"spent + remaining to spend"],
     ["Budget",t.hasBgt?t.bgt:null,"budget hours, whole duration"]];
@@ -529,8 +533,8 @@ function MpManMonths({t,hyp,rate,bRec,meta,saveMeta,can}){
   return <div className="card" style={{marginBottom:14}}>
     <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
       <button type="button" onClick={toggle} style={{background:"none",border:"none",cursor:"pointer",fontWeight:700,fontSize:14,padding:0,fontFamily:"inherit"}}>{open?"▾":"▸"} 👷 Man-months</button>
-      <span style={{fontSize:12.5,color:"#555"}}>Remaining to spend <b>{invFmt(t.remaining,0)} h</b> = <b>{invFmt(mpMM(t.remaining,hyp),1)} man-months</b>
-        {ml.months?<> ÷ {invFmt(ml.months,1)} months = <b style={{fontSize:15,color:"var(--brand-ink,#173b63)"}}>{invFmt(ml.menP,1)} men left</b></>:<span style={{color:"#b35c00"}}> · type the remaining months</span>}
+      <span style={{fontSize:12.5,color:"#555"}}>{ml.bLeft!==null?"Budget left":"Remaining planned"} <b>{invFmt(ml.src,0)} h</b> = <b>{invFmt(mpMM(ml.src,hyp),1)} man-months</b>
+        {ml.months?<> ÷ {invFmt(ml.months,1)} months = <b style={{fontSize:15,color:"var(--brand-ink,#173b63)"}}>{invFmt(ml.men,1)} men left</b></>:<span style={{color:"#b35c00"}}> · type the remaining months</span>}
         <span style={{color:"#999"}}> · 1 man-month = {invFmt(hyp.days,1)} d × {invFmt(hyp.hpd,1)} h = {invFmt(hyp.hpm,0)} h</span></span>
     </div>
     {open&&<div style={{display:"flex",gap:16,flexWrap:"wrap",marginTop:10,alignItems:"flex-start"}}>
@@ -629,10 +633,10 @@ function MpOverview({M,M0,filtered,fWbs,knownActs,onOpenWeek,onAlignPlan,bRec,me
       <div style={{flex:"1 1 200px",display:"flex"}}><MpBig hyp={hyp} label="⏳ Remaining to spend (planned)" value={t.remaining} unit="h" colour={MP_COL_BUDGET} bg="var(--gold-soft)"
         sub={(t.cutoff?"planned after W"+mpIsoWeek(t.cutoff):"whole plan, no real hours yet")+(rate?" · "+eur(t.remaining):"")
           +(hasB?" · budget left "+invFmt(t.bgt-(t.cutoff?t.bgtToDate:0),0)+" h ("+mpSigned(t.bgt-(t.cutoff?t.bgtToDate:0)-t.remaining)+" h vs remaining planned)":"")}/></div>
-      {/* Men left = remaining to spend ÷ hours per man-month ÷ remaining months */}
+      {/* Men left = budget left (budget − spent) ÷ hours per man-month ÷ remaining months */}
       {(function(){var ml=mpMenLeft(t,hyp,bRec);
-        return <div style={{flex:"1 1 200px",display:"flex"}}><InvBig label="👷 Men left" value={ml.menP} unit="men" colour="var(--brand-ink,#173b63)" bg="var(--gold-soft)"
-          sub={ml.months?invFmt(mpMM(t.remaining,hyp),1)+" man-months to spend ÷ "+invFmt(ml.months,1)+" months"+(ml.typed?"":" (to "+fmtDate(ml.end)+")")+" · "+invFmt(hyp.hpm,0)+" h / man-month":"type the remaining months in 👷 Man-months"}/></div>;})()}
+        return <div style={{flex:"1 1 200px",display:"flex"}}><InvBig label="👷 Men left" value={ml.men} unit="men" colour="var(--brand-ink,#173b63)" bg="var(--gold-soft)"
+          sub={ml.months?ml.srcLbl+" "+invFmt(ml.src,0)+" h = "+invFmt(mpMM(ml.src,hyp),1)+" man-months ÷ "+invFmt(ml.months,1)+" months"+(ml.typed?"":" (to "+fmtDate(ml.end)+")")+(ml.bLeft!==null&&ml.menP!==null?" · planned "+invFmt(ml.menP,1)+" men":""):"type the remaining months in 👷 Man-months"}/></div>;})()}
       {hasB&&<MpBig hyp={hyp} label="Variance vs budget" value={t.bgtDiff} unit="h" colour={t.bgtDiff===null?null:mpVarCol(t.bgtPct)} sub={t.bgtPct===null?"budget − spent to date":(t.bgtPct>0?"+":"")+t.bgtPct+" % · "+(rate?eur(t.bgtDiff)+" · ":"")+(t.bgtDiff<0?"overspent":t.bgtDiff>0?"under budget":"on budget")}/>}
       <MpBig hyp={hyp} label="Variance vs planned" value={t.diff} unit="h" colour={t.diff===null?null:mpVarCol(t.pct)} sub={t.pct===null?"planned − spent to date":(t.pct>0?"+":"")+t.pct+" % · "+(t.diff<0?"above plan":t.diff>0?"below plan":"on plan")}/>
       <MpBig hyp={hyp} label="Forecast at completion" value={t.eac} unit="h" colour={(hasB?t.eacBgtDiff:t.eacDiff)<0?"#b3302a":"#1e6b3a"} sub={"spent + remaining planned · "+(hasB?mpSigned(t.eacBgtDiff)+" h vs budget"+(rate?" ("+eur(t.eacBgtDiff)+")":""):mpSigned(t.eacDiff)+" h vs planned")}/>
@@ -890,8 +894,8 @@ function mpOpenReport(M,bRec,notes,filterLabel,bWbs,hyp){
   html+='<div class="kpis">'+kpi.map(function(k){return '<div class="k"><span>'+esc(k[0])+'</span><b>'+k[1]+'</b><i>'+esc(k[2])+'</i></div>';}).join("")+'</div>';
   // man-months: the hypotheses and the main figures converted
   if(hyp&&hyp.hpm>0){
-    var r8=rate||hyp.rate||0,ml=mpMenLeft(t,hyp,bRec),mmL=[["Remaining to spend (planned)",t.remaining,1],["Budget left (budget − spent)",hasB?t.bgt-t.real:null,1],["Spent to date",t.real],["Forecast at completion",t.eac],["Budget",hasB?t.bgt:null]];
-    html+='<h2>Man-months</h2><div class="sub">1 man-month = '+invFmt(hyp.days,1)+' days × '+invFmt(hyp.hpd,1)+' h = '+invFmt(hyp.hpm,0)+' h'+(r8?' · '+invFmt(r8,2)+' €/h = '+invFmt(r8*hyp.hpm,0)+' € per man-month':'')+(ml.months?' · <b>'+invFmt(ml.menP,1)+' men left</b> over the remaining '+invFmt(ml.months,1)+' months':'')+'</div>'
+    var r8=rate||hyp.rate||0,ml=mpMenLeft(t,hyp,bRec),mmL=[["Budget left (budget − spent)",hasB?t.bgt-t.real:null,1],["Remaining to spend (planned)",t.remaining,1],["Spent to date",t.real],["Forecast at completion",t.eac],["Budget",hasB?t.bgt:null]];
+    html+='<h2>Man-months</h2><div class="sub">1 man-month = '+invFmt(hyp.days,1)+' days × '+invFmt(hyp.hpd,1)+' h = '+invFmt(hyp.hpm,0)+' h'+(r8?' · '+invFmt(r8,2)+' €/h = '+invFmt(r8*hyp.hpm,0)+' € per man-month':'')+(ml.months?' · <b>'+invFmt(ml.men,1)+' men left</b> ('+ml.srcLbl+') over the remaining '+invFmt(ml.months,1)+' months':'')+'</div>'
       +'<table><thead><tr><th style="text-align:left"></th><th>Hours</th><th>Man-months</th><th>Men left</th><th>€</th></tr></thead><tbody>'
       +mmL.map(function(l){var v=l[1],mm=mpMM(v,hyp);return '<tr><td style="text-align:left">'+esc(l[0])+'</td><td>'+(v===null?"—":h(v))+'</td><td><b>'+(mm===null?"—":invFmt(mm,1))+'</b></td><td>'+(!l[2]||mm===null||!ml.months?"—":invFmt(mm/ml.months,1))+'</td><td>'+(v===null||!r8?"—":invFmt(v*r8,0))+'</td></tr>';}).join("")+'</tbody></table>';
   }
