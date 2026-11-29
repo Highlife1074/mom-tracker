@@ -30,7 +30,7 @@
 // _invHas, invCanDelete, _invUpsert, _invRemove (app-inventory).
 // ===========================================================================
 
-var CON_VERSION="2026-11-28-a";
+var CON_VERSION="2026-11-29-a";
 var CON_UNIT="m³";
 var CON_DEFAULT_TYPES=["C15 blinding","C30/37","C40/50","C50/60","C60/75"];
 var CON_WARN_PCT=3;            // a variance above this % of the theoretical is flagged
@@ -2081,50 +2081,56 @@ function conGroupProgress(c,types,wbs,pours,whole){
   t.varDwg=t.okD&&t.dwgEarned>CON_EPS?t.poured-t.dwgEarned:null;
   return{groups:groups,total:t};
 }
+// One tile per group (lean concrete / other concretes) + a total tile: progress, poured, then the
+// analysis vs budget (blue) and vs drawings (salmon), as in the cut-off table. The method is in "ⓘ How".
 function ConGroupProgress({gp,whole,basis}){
-  // Columns grouped by analysis, like the cut-off table: blue = vs budget, salmon = vs drawings.
-  var R={textAlign:"right"},B=R,D=R;   // backgrounds from the classes cb / cd (con-cut CSS)
+  const [how,setHow]=useState(false);
   var showB=basis!=="dwg",showD=basis!=="budget";
   var sg=function(v){return v===null||v===undefined?"—":(v>0?"+":"")+conFmt(v);};
-  function row(g,isTot){
-    var eacB=g.rtsB===null||g.rtsB===undefined?null:g.poured+g.rtsB,eacD=g.rtsD===null||g.rtsD===undefined?null:g.poured+g.rtsD;
-    return <tr key={g.key} style={isTot?{fontWeight:700,background:"#f7f6f2"}:undefined}>
-      <td><b>{g.label}</b>{!isTot&&<div style={{fontSize:10,color:"#888"}}>{g.names.join(", ")}</div>}</td>
-      <td style={R}>{isTot?"":g.basis?<>{conFmt(g.basisQty)}<div style={{fontSize:10,color:"#888"}}>{g.basis}</div></>:"—"}</td>
-      <td style={R}>{isTot?"":g.basis?conFmt(g.basisEarned):"—"}</td>
-      <td style={Object.assign({fontWeight:700},R)}>{g.pct===null?"—":(g.pct*100).toFixed(1)+"%"}{!isTot&&g.nNoPct>0&&<div style={{fontSize:10,fontWeight:400,color:"#ef6c00"}} title="Items with quantities but no progress % typed: counted at 0%">{g.nNoPct} at 0%</div>}</td>
-      <td style={R}>{conFmt(g.poured)}</td>
-      {showB&&<>
-        <td className="cb" style={B}>{conFmt(g.budget)}{g.budMan&&<div style={{fontSize:10,color:"var(--gold-ink)"}}>typed total</div>}</td>
-        <td className="cb" style={B}>{g.budgetEarned===null?"—":conFmt(g.budgetEarned)}</td>
-        <td className="cb" style={Object.assign({},B,{fontWeight:700,color:g.variance===null?undefined:conLossCol(g.variance)})}>{sg(g.variance)}<div style={{fontSize:10,fontWeight:400}}>{g.varPct===null?"":conPct(g.varPct)}</div></td>
-        <td className="cb" style={B}>{g.rtsB===null||g.rtsB===undefined?"—":conFmt(g.rtsB)}</td>
-        <td className="cb" style={Object.assign({},B,{fontWeight:700,color:eacB===null?undefined:conLossCol(eacB-g.budget)})}>{eacB===null?"—":conFmt(eacB)}<div style={{fontSize:10,fontWeight:400}}>{eacB===null?"":sg(eacB-g.budget)+" vs budget"}</div></td>
-      </>}
-      {showD&&<>
-        <td className="cd" style={D}>{g.dwg>CON_EPS?conFmt(g.dwg):"—"}{g.dwgMan&&<div style={{fontSize:10,color:"var(--gold-ink)"}}>typed total</div>}</td>
-        <td className="cd" style={D}>{g.dwgEarned===null||g.dwgEarned===undefined?"—":conFmt(g.dwgEarned)}</td>
-        <td className="cd" style={Object.assign({},D,{fontWeight:700,color:g.varDwg===null||g.varDwg===undefined?undefined:conLossCol(g.varDwg)})}>{sg(g.varDwg)}</td>
-        <td className="cd" style={D}>{g.rtsD===null||g.rtsD===undefined?"—":conFmt(g.rtsD)}</td>
-        <td className="cd" style={Object.assign({},D,{fontWeight:700,color:eacD===null?undefined:conLossCol(eacD-g.dwg)})}>{eacD===null?"—":conFmt(eacD)}<div style={{fontSize:10,fontWeight:400}}>{eacD===null?"":sg(eacD-g.dwg)+" vs drawings"}</div></td>
-      </>}
-    </tr>;
+  var nil=function(v){return v===null||v===undefined;};
+  function line(lbl,val,o){o=o||{};
+    return <div style={{display:"flex",justifyContent:"space-between",gap:8,fontSize:12,padding:"1px 0"}} title={o.tip||""}>
+      <span style={{color:"#555"}}>{lbl}</span>
+      <span style={{fontWeight:o.bold?700:500,color:o.col,textAlign:"right"}}>{val}{o.sub&&<span style={{fontSize:10,fontWeight:400,marginLeft:4}}>{o.sub}</span>}</span></div>;}
+  function block(title,bg,col,rows){
+    return <div style={{background:bg,borderRadius:6,padding:"6px 8px",marginTop:6}}>
+      <div style={{fontSize:10.5,fontWeight:700,letterSpacing:".04em",textTransform:"uppercase",color:col,marginBottom:2}}>{title}</div>{rows}</div>;}
+  function tile(g,isTot){
+    var eacB=nil(g.rtsB)?null:g.poured+g.rtsB,eacD=nil(g.rtsD)?null:g.poured+g.rtsD;
+    return <div key={g.key} className="card" style={{flex:"1 1 280px",maxWidth:420,margin:0,padding:"10px 12px",borderTop:"3px solid "+(isTot?"var(--brand)":"var(--rule)")}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"baseline",gap:8}}>
+        <div><b style={{fontSize:13.5}}>{g.label}</b>{!isTot&&<div style={{fontSize:10.5,color:"#888"}}>{g.names.join(", ")}</div>}</div>
+        <div style={{textAlign:"right"}}><div style={{fontSize:22,fontWeight:700,color:"var(--brand-ink,#173b63)",lineHeight:1.1}}>{g.pct===null?"—":(g.pct*100).toFixed(1)+"%"}</div>
+          <div style={{fontSize:10,color:"#888"}}>progress</div></div>
+      </div>
+      {!isTot&&g.basis&&<div style={{fontSize:11,color:"#888",marginTop:2}} title="What the progress is measured on: each WBS's drawings, or its budget when it has no drawings">{conFmt(g.basisEarned)} done of {conFmt(g.basisQty)} {CON_UNIT} ({g.basis})</div>}
+      {!isTot&&g.nNoPct>0&&<div style={{fontSize:11,color:"#ef6c00"}} title="Items with quantities but no progress % typed: counted at 0%">⚠ {g.nNoPct} WBS at 0% (no % typed)</div>}
+      <div style={{marginTop:4}}>{line("Poured at cut-off",conFmt(g.poured)+" "+CON_UNIT,{bold:true})}</div>
+      {showB&&block("vs budget",CON_BG_BUD,"var(--brand-ink,#173b63)",<>
+        {line("Budget",conFmt(g.budget),{sub:g.budMan?"typed total":""})}
+        {line("Budget unlocked",nil(g.budgetEarned)?"—":conFmt(g.budgetEarned),{tip:"Budget × progress"})}
+        {line("Loss (+) / gain (−)",sg(g.variance),{bold:true,col:nil(g.variance)?undefined:conLossCol(g.variance),sub:nil(g.varPct)?"":conPct(g.varPct),tip:"Poured − budget unlocked"})}
+        {line("RTS",nil(g.rtsB)?"—":conFmt(g.rtsB),{tip:"Budget − budget unlocked"})}
+        {line("EOS",eacB===null?"—":conFmt(eacB),{bold:true,col:eacB===null?undefined:conLossCol(eacB-g.budget),sub:eacB===null?"":sg(eacB-g.budget),tip:"Poured + RTS; small figure = EOS − budget"})}
+      </>)}
+      {showD&&block("vs drawings",CON_BG_DWG,"#8a3a1c",<>
+        {line("Drawings",g.dwg>CON_EPS?conFmt(g.dwg):"—",{sub:g.dwgMan?"typed total":""})}
+        {line("Drawings unlocked",nil(g.dwgEarned)?"—":conFmt(g.dwgEarned),{tip:"Drawings × progress"})}
+        {line("Loss (+) / gain (−)",sg(g.varDwg),{bold:true,col:nil(g.varDwg)?undefined:conLossCol(g.varDwg),tip:"Poured − drawings unlocked"})}
+        {line("RTS",nil(g.rtsD)?"—":conFmt(g.rtsD),{tip:"Drawings × (1 − progress)"})}
+        {line("EOS",eacD===null?"—":conFmt(eacD),{bold:true,col:eacD===null?undefined:conLossCol(eacD-g.dwg),sub:eacD===null?"":sg(eacD-g.dwg),tip:"Poured + RTS; small figure = EOS − drawings"})}
+      </>)}
+    </div>;
   }
-  return <div className="card" style={{marginBottom:12}}>
-    <div style={{fontWeight:700,fontSize:14,marginBottom:4}}>Progress per group — the progress of the WBS applied to the total budget and drawings</div>
-    <div style={{fontSize:11,color:"#888",marginBottom:8}}>Lean concrete is measured apart from all the other concretes (tick “Lean concrete” on a type in Types). Progress of a group = Σ (quantity × progress % of each WBS) ÷ Σ quantities, the quantity of a WBS being its drawings, or its budget when it has no drawings; WBS without a % count at 0%. That % unlocks the budget (budget unlocked) and the drawings (drawings unlocked). That % unlocks the group's total budget{whole?" (the typed project total when there is one)":""}, split per WBS or not. All types, whatever the type filter.{whole?"":" Zone / search filter on: totals are the sums of the WBS shown, typed project totals are not used."} RTS here = what is left of the budget / of the drawings at that progress; EOS = poured + RTS.</div>
+  return <div style={{marginBottom:12}}>
+    <div style={{display:"flex",alignItems:"baseline",gap:10,marginBottom:6}}>
+      <b style={{fontSize:14}}>Progress per group</b>
+      <span style={{fontSize:11,color:"#888"}}>the WBS progress applied to the total budget and drawings{whole?"":" · zone / search on: sums of the WBS shown"}</span>
+      <button type="button" className="btn btn-sm" style={{padding:"1px 8px"}} onClick={function(){setHow(!how);}}>ⓘ How</button>
+    </div>
+    {how&&<div style={{fontSize:11,color:"#666",marginBottom:8}}>Lean concrete is measured apart from all the other concretes (tick “Lean concrete” on a type in 🏷 Types, WBS tab). Progress of a group = Σ (quantity × progress % of each WBS) ÷ Σ quantities, the quantity of a WBS being its drawings, or its budget when it has no drawings; WBS without a % count at 0%. That % unlocks the group's total budget{whole?" (the typed project total when there is one)":""} and drawings, split per WBS or not. All types, whatever the type filter.{whole?"":" Zone / search filter on: totals are the sums of the WBS shown, typed project totals are not used."} RTS = what is left of the budget / of the drawings at that progress; EOS = poured + RTS.</div>}
     {!gp.groups.length?<div style={{fontSize:12,color:"#888"}}>No quantities yet.</div>:
-    <div style={{overflowX:"auto"}}><table className="tbl con-cut" style={{fontSize:12,overflow:"visible"}}>
-      <thead>
-        <tr><th colSpan={5} style={{borderBottom:"none"}}/>
-          {showB&&<th colSpan={5} className="cb" style={{textAlign:"center",color:"var(--brand-ink,#173b63)"}}>Analysis vs budget</th>}
-          {showD&&<th colSpan={5} className="cd" style={{textAlign:"center",color:"#8a3a1c"}}>Analysis vs drawings</th>}</tr>
-        <tr><th>Group</th><th style={R} title="What the progress is measured on: each WBS's drawings quantities, or its budget lines when it has no drawings">Measured qty</th><th style={R} title="Measured qty × progress %">Done</th><th style={R}>Progress</th>
-        <th style={R} title="Concrete poured up to the cut-off date, these types">Poured</th>
-        {showB&&<><th className="cb" style={B}>Budget</th><th className="cb" style={B} title="Budget × progress">Budget unlocked</th><th className="cb" style={B} title="Poured − budget unlocked: > 0 loss, < 0 gain">vs budget</th><th className="cb" style={B} title="Budget − budget unlocked">RTS</th><th className="cb" style={B} title="Poured + RTS on the budget">EOS</th></>}
-        {showD&&<><th className="cd" style={D}>Drawings</th><th className="cd" style={D} title="Drawings × progress of the group">Drawings unlocked</th><th className="cd" style={D} title="Poured − drawings × progress">vs drawings</th><th className="cd" style={D} title="Drawings × (1 − progress)">RTS</th><th className="cd" style={D} title="Poured + RTS on the drawings">EOS</th></>}</tr></thead>
-      <tbody>{gp.groups.map(function(g){return row(g,false);})}{gp.groups.length>1&&row(gp.total,true)}</tbody>
-    </table></div>}
+    <div style={{display:"flex",gap:10,flexWrap:"wrap"}}>{gp.groups.map(function(g){return tile(g,false);})}{gp.groups.length>1&&tile(gp.total,true)}</div>}
   </div>;
 }
 // Every variance is coloured by its sign: red = loss / overrun (> 0), green = gain (< 0), whatever its size.
