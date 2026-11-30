@@ -22,7 +22,7 @@
 // isAppAdmin come from app-core.js. Everything is stored in kg and shown in tonnes.
 // ===========================================================================
 
-var STEEL_VERSION="2026-10-08-a";
+var STEEL_VERSION="2026-11-30-a";
 var STEEL_DIAMETERS=["8","10","12","14","16","18","20","22","25","28","32"];
 var STEEL_MESH="Mesh";
 var STEEL_UNSPLIT="Not split";
@@ -38,7 +38,9 @@ function newSteelDocket(o){return Object.assign({id:uuid(),no:"",date:today(),su
 function newSteelLine(o){return Object.assign({id:uuid(),mesh:false,dia:"12",ref:"",sheets:0,kgPerSheet:0,kg:0},o||{});}
 function newSteelWbs(o){return Object.assign({id:uuid(),code:"",description:"",zone:"",level:"",mesh:false,theoKg:0,bySplit:false,split:{}},o||{});}
 // procStock: {PROCESSOR KEY: kg} — stock declared by each processor at this point
-function newSteelPeriod(o){return Object.assign({id:uuid(),date:today(),label:"",stockKg:0,stockBySplit:false,stockSplit:{},procStock:{},progress:{},status:"draft",note:"",enteredBy:window._currentUser?window._currentUser.name:"",validatedBy:"",validatedAt:"",frozen:null},o||{});}
+// rts: {wbsId: kg} — remain to be spent, real, typed by hand per WBS line (as the concrete RTS real)
+// notes: {wbsId: text} — explanation per WBS line, editable even on a validated point
+function newSteelPeriod(o){return Object.assign({id:uuid(),date:today(),label:"",stockKg:0,stockBySplit:false,stockSplit:{},procStock:{},progress:{},rts:{},notes:{},status:"draft",note:"",enteredBy:window._currentUser?window._currentUser.name:"",validatedBy:"",validatedAt:"",frozen:null},o||{});}
 
 // ---------------------------------------------------------------- calculations
 function _stNum(v){var n=Number(v);return isFinite(n)?n:0;}
@@ -105,6 +107,7 @@ function steelWbsByCat(w){
 }
 function steelPeriodStock(p){return p.stockBySplit?_stSum(p.stockSplit):_stNum(p.stockKg);}
 function steelPct(p,wbsId){return Math.max(0,Math.min(100,_stNum((p.progress||{})[wbsId])));}
+function steelRtsHas(p,wbsId){var r=p.rts||{};return Object.prototype.hasOwnProperty.call(r,wbsId)&&r[wbsId]!==null&&r[wbsId]!=="";}
 
 // All the figures at the date of a financial point. A per-diameter figure is only given
 // when the data behind it is split; otherwise null, with the reason in `why`, so the
@@ -142,16 +145,30 @@ function steelFigures(p,dockets,wbs){
     var by=steelWbsByCat(w);
     Object.keys(by).forEach(function(c){var v=by[c]*fr;theoCat[c]=(theoCat[c]||0)+v;theo+=v;});
   });
+  // Budget (all WBS, whatever their progress) and the remain to be spent, real (typed per WBS).
+  // A WBS with budget left and no RTS real typed is "to type" and counts 0, as in the concrete.
+  var budget=0,budCat={},rtsReal=0,rtsCat={},nRtsMissing=0,rtsMissing=[],rtsTyped=0;
+  (wbs||[]).forEach(function(w){
+    var b=steelWbsKg(w),by=steelWbsByCat(w),fr=steelPct(p,w.id)/100;
+    budget+=b;
+    Object.keys(by).forEach(function(c){budCat[c]=(budCat[c]||0)+by[c];});
+    var has=steelRtsHas(p,w.id),rr=has?_stNum(p.rts[w.id]):0;
+    if(has)rtsTyped++;
+    else if(b*(1-fr)>0.5){nRtsMissing++;rtsMissing.push(w.id);}
+    rtsReal+=rr;
+    // RTS real per diameter: the WBS remain spread over its budget breakdown
+    if(rr&&b>0)Object.keys(by).forEach(function(c){rtsCat[c]=(rtsCat[c]||0)+rr*by[c]/b;});
+  });
   var consumed=delivered-stock;
-  var variance=consumed-theo;
+  var variance=theo-consumed;        // reference − real: < 0 loss (more steel used than earned), > 0 gain
   var delSplit=!delCat[STEEL_UNSPLIT],theoSplit=!theoCat[STEEL_UNSPLIT];
   var keys={};
-  [delCat,theoCat,stockCat||{}].forEach(function(o){Object.keys(o).forEach(function(k){if(k!==STEEL_UNSPLIT&&_stNum(o[k]))keys[k]=true;});});
+  [delCat,theoCat,stockCat||{},budCat].forEach(function(o){Object.keys(o).forEach(function(k){if(k!==STEEL_UNSPLIT&&_stNum(o[k]))keys[k]=true;});});
   var rows=Object.keys(keys).sort(function(a,b){return steelCatOrder(a)-steelCatOrder(b);}).map(function(c){
     var dl=delCat[c]||0,st=stockCat?_stNum(stockCat[c]):null,th=theoCat[c]||0;
     var cons=(delSplit&&stockCat)?dl-st:null;
-    var vr=(cons!==null&&theoSplit)?cons-th:null;
-    return{cat:c,delivered:dl,stock:st,consumed:cons,theo:th,variance:vr,variancePct:(vr!==null&&th>0)?vr/th*100:null};
+    var vr=(cons!==null&&theoSplit)?th-cons:null;
+    return{cat:c,delivered:dl,stock:st,consumed:cons,theo:th,variance:vr,variancePct:(vr!==null&&th>0)?vr/th*100:null,budget:budCat[c]||0,rts:rtsCat[c]||0};
   });
   var why=[];
   if(!delSplit)why.push(steelFmtT(delCat[STEEL_UNSPLIT])+" t delivered on dockets without a diameter breakdown");
@@ -167,20 +184,24 @@ function steelFigures(p,dockets,wbs){
     var loss=has?balance-st:null;
     var processed=has?r.issued-st:null;
     if(!has&&Math.abs(balance)>0.5)missingStock.push(r.name);
-    return Object.assign(r,{balance:balance,stock:st,loss:loss,lossPct:(loss!==null&&processed>0)?loss/processed*100:null});
+    var lossPct=(loss!==null&&processed>0)?loss/processed*100:null;
+    // shown as loss / gain = declared stock − balance (< 0 loss), as every variance
+    return Object.assign(r,{balance:balance,stock:st,loss:loss,lossPct:lossPct,lg:loss===null?null:-loss,lgPct:lossPct===null?null:-lossPct});
   });
   var procStockTotal=procList.reduce(function(s,r){return s+(r.stock||0);},0);
   var overall=null;
   if(!missingStock.length){
     var oc=purchased-stock-procStockTotal;
-    overall={purchased:purchased,stock:stock+procStockTotal,consumed:oc,variance:oc-theo,variancePct:theo>0?(oc-theo)/theo*100:null};
+    overall={purchased:purchased,stock:stock+procStockTotal,consumed:oc,variance:theo-oc,variancePct:theo>0?(theo-oc)/theo*100:null};
   }
   return{
     date:date,nDockets:nDockets,delivered:delivered,stock:stock,consumed:consumed,theo:theo,
     variance:variance,variancePct:theo>0?variance/theo*100:null,
     rows:rows,delUnsplit:delCat[STEEL_UNSPLIT]||0,theoUnsplit:theoCat[STEEL_UNSPLIT]||0,
     splitComplete:why.length===0,why:why,
-    purchased:purchased,procs:procList,overall:overall,missingProcStock:missingStock
+    purchased:purchased,procs:procList,overall:overall,missingProcStock:missingStock,
+    budget:budget,rtsReal:rtsReal,nRtsMissing:nRtsMissing,rtsMissing:rtsMissing,rtsTyped:rtsTyped,
+    budUnsplit:budCat[STEEL_UNSPLIT]||0,rtsUnsplit:rtsCat[STEEL_UNSPLIT]||0
   };
 }
 function steelPrevPeriod(p,periods){
@@ -211,12 +232,55 @@ function steelFmtT(kg){
   return t.toLocaleString("en-GB",{minimumFractionDigits:1,maximumFractionDigits:1});
 }
 function steelFmtPct(v){return v===null||v===undefined?"—":(v>0?"+":"")+v.toFixed(1)+"%";}
-function steelVarColour(pct,limit){
-  if(pct===null||pct===undefined)return"#888";
-  if(pct<0)return"#b3302a";                         // below theoretical: progress overstated, docket missing or stock miscounted
-  if(pct>(limit||STEEL_WARN_PCT))return"#ef6c00";
-  return"#1e6b3a";
+// Every variance = reference − real: < 0 loss (red), > 0 gain (green), coloured by its SIGN
+// whatever its size, as in the concrete (conLossCol).
+function steelVarColour(v){
+  if(v===null||v===undefined)return"#888";
+  return v<-0.05?"#b3302a":v>0.05?"#1e6b3a":"var(--ink)";
 }
+function steelLossCol(kg){return kg===null||kg===undefined?undefined:kg<-0.5?"#b3302a":kg>0.5?"#1e6b3a":undefined;}
+function steelFmtSigned(kg){if(kg===null||kg===undefined)return"—";var v=_stNum(kg);return(v>0.05?"+":"")+steelFmtT(v);}
+
+// ---- The standard cost-control columns, the same as the concrete cut-offs (CON_STD_COLS), in tonnes:
+// BUDGET · PROGRESS % · EARNED · CONSUMED · LOSS / GAIN · % · BUDGET REMAIN · REAL REMAIN · VAR ON THE REMAIN ·
+// EOS TOTAL · VAR EOS · % VAR. Every variance = reference − real (loss < 0):
+//   earned = Σ budget × %, consumed = delivered − stock, loss / gain = earned − consumed,
+//   budget remain = budget − earned, real remain = RTS real typed per WBS, var on the remain = budget remain − real remain,
+//   EOS = consumed + real remain, var EOS = budget − EOS, % var = var EOS ÷ budget.
+var STEEL_STD_COLS=[
+  ["B","Budget","Theoretical of the steel WBS lines (t)"],["P","Progress %","Earned ÷ budget"],
+  ["E","Earned","Σ WBS theoretical × progress %"],["R","Consumed","Delivered − stock at the date of the point"],
+  ["LG","Loss / gain","Earned − consumed: < 0 loss, > 0 gain"],["LGp","%","Loss / gain ÷ earned"],
+  ["BR","Budget remain","Budget − earned"],["RR","Real remain","Remain to be spent, real: typed by hand per WBS (RTS real)"],
+  ["VR","Var on the remain","Budget remain − real remain: < 0 more steel to place than the budget left"],
+  ["EOS","EOS total","Consumed + real remain"],["VE","Var EOS","Budget − EOS (= loss / gain + var on the remain)"],["VEp","% var","Var EOS ÷ budget"]];
+// o: {B, E, R (null = not known), RR, nMiss}
+function steelStd(o){
+  var B=_stNum(o.B),E=_stNum(o.E),R=o.R===null||o.R===undefined?null:_stNum(o.R),RR=_stNum(o.RR);
+  var LG=R===null?null:E-R,BR=B-E,VR=BR-RR,EOS=R===null?null:R+RR,VE=EOS===null?null:B-EOS;
+  return{B:B,P:B>0.5?E/B*100:null,E:E,R:R,LG:LG,LGp:(LG!==null&&E>0.5)?LG/E*100:null,BR:BR,RR:RR,nMiss:o.nMiss||0,
+    VR:VR,EOS:EOS,VE:VE,VEp:(VE!==null&&B>0.5)?VE/B*100:null};
+}
+function steelStdSite(f){return steelStd({B:f.budget,E:f.theo,R:f.consumed,RR:f.rtsReal,nMiss:f.nRtsMissing});}
+function steelStdOverall(f){return f.overall?steelStd({B:f.budget,E:f.theo,R:f.overall.consumed,RR:f.rtsReal,nMiss:f.nRtsMissing}):null;}
+function steelStdCat(r){return steelStd({B:r.budget,E:r.theo,R:r.consumed,RR:r.rts});}
+function steelStdTxt(s,k){
+  if(!s)return"—";
+  var v=s[k];if(v===null||v===undefined)return"—";
+  if(k==="P")return v.toFixed(1)+"%";
+  if(k==="LGp"||k==="VEp")return steelFmtPct(v);
+  if(k==="LG"||k==="VR"||k==="VE")return steelFmtSigned(v);
+  return steelFmtT(v);
+}
+function steelStdCol(s,k){
+  if(!s)return null;
+  if(k==="LG"||k==="LGp")return steelLossCol(s.LG);
+  if(k==="VR")return steelLossCol(s.VR);
+  if(k==="VE"||k==="VEp")return steelLossCol(s.VE);
+  if(k==="RR"&&s.nMiss)return"#b35c00";
+  return null;
+}
+function steelStdBold(k){return k==="LG"||k==="VE"||k==="EOS";}
 
 // pt-docket/1 — what Claude returns when asked to read a delivery docket (PDF or photo).
 // {format:"pt-docket/1", no, date:"YYYY-MM-DD", supplier, orderRef, bbs, zone,
@@ -306,6 +370,43 @@ function SteelSplitInputs({split,onChange,disabled}){
   </div>;
 }
 
+var STEEL_BG="#eef3fb",STEEL_HB="#d6e3f6",STEEL_INK="var(--brand-ink,#173b63)";
+// The 12 standard figures as small tiles, in the standard order (same look as the concrete ConStdStrip).
+function SteelStdStrip({s,title,note,bg}){
+  return <div style={{background:bg||STEEL_BG,borderRadius:8,padding:"8px 10px",marginBottom:10}}>
+    <div style={{fontSize:10.5,fontWeight:700,letterSpacing:".06em",textTransform:"uppercase",color:STEEL_INK,marginBottom:6}}>{title}{note&&<span style={{fontWeight:400,textTransform:"none",letterSpacing:0,color:"#777",marginLeft:8}}>{note}</span>}</div>
+    {!s?<div style={{fontSize:12,color:"#888"}}>Nothing to show.</div>:
+    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(104px,1fr))",gap:6}}>
+      {STEEL_STD_COLS.map(function(c){var k=c[0],col=steelStdCol(s,k);
+        return <div key={k} title={c[2]} style={{background:"#fff",borderRadius:6,padding:"5px 8px",border:"1px solid rgba(0,0,0,.06)"}}>
+          <div style={{fontSize:9.5,fontWeight:700,letterSpacing:".04em",textTransform:"uppercase",color:"#777",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{c[1]}</div>
+          <div style={{fontSize:16,fontWeight:steelStdBold(k)?800:600,color:col||"var(--ink)",fontVariantNumeric:"tabular-nums"}}>{steelStdTxt(s,k)}{k!=="P"&&k!=="LGp"&&k!=="VEp"&&s[k]!==null&&s[k]!==undefined?<small style={{fontSize:10,fontWeight:400,color:"#888"}}> t</small>:null}</div>
+          {k==="RR"&&s.nMiss?<div style={{fontSize:10,color:"#b35c00"}}>{s.nMiss} WBS to type</div>:null}</div>;})}
+    </div>}
+  </div>;
+}
+// A table of the standard columns: one line per item. items: [{key, label, sub, s, bold, hl, onClick, extra}]
+// extraHead / extra: optional columns after the 12 standard ones.
+function SteelStdTable({title,note,first,items,extraHead,foot}){
+  if(!items.length)return null;
+  var R={textAlign:"right"};
+  return <div style={{marginBottom:14}}>
+    {title&&<div className="card-title" style={{fontSize:14}}>{title}{note&&<span style={{fontSize:12,fontWeight:400,color:"#888",marginLeft:6}}>{note}</span>}</div>}
+    <div style={{overflowX:"auto"}}><table className="tbl" style={{fontSize:12}}>
+      <thead><tr><th>{first}</th>{STEEL_STD_COLS.map(function(c){return <th key={c[0]} style={Object.assign({background:STEEL_HB},R)} title={c[2]}>{c[1]}{c[0]!=="P"&&c[0]!=="LGp"&&c[0]!=="VEp"?" t":""}</th>;})}{(extraHead||[]).map(function(h,i){return <th key={"x"+i}>{h}</th>;})}</tr></thead>
+      <tbody>{items.map(function(x){var s=x.s;
+        return <tr key={x.key} onClick={x.onClick} style={{cursor:x.onClick?"pointer":undefined,fontWeight:x.bold?700:undefined,outline:x.hl?"2px solid var(--gold)":undefined}}>
+          <td style={{whiteSpace:"nowrap"}}>{x.label}{x.sub&&<div style={{fontSize:10,fontWeight:400,color:"#888"}}>{x.sub}</div>}</td>
+          {STEEL_STD_COLS.map(function(c){var k=c[0];
+            return <td key={k} style={Object.assign({background:x.bold?STEEL_HB:STEEL_BG,fontWeight:steelStdBold(k)||x.bold?700:undefined,color:steelStdCol(s,k)||undefined,whiteSpace:"nowrap"},R)}>
+              {steelStdTxt(s,k)}{k==="RR"&&s&&s.nMiss?<div style={{fontSize:9.5,fontWeight:400,color:"#b35c00"}}>{s.nMiss} to type</div>:null}</td>;})}
+          {(x.extra||[]).map(function(v,i){return <td key={"x"+i}>{v}</td>;})}
+        </tr>;})}</tbody>
+    </table></div>
+    {foot}
+  </div>;
+}
+
 // ---------------------------------------------------------------- main view
 function SteelView({dockets,saveDockets,wbs,saveWbs,periods,savePeriods,zones,tasks,saveTasks,canEdit,isAdmin,currentUser}){
   const [tab,setTab]=useState((periods||[]).length?"analysis":"dockets");
@@ -348,20 +449,29 @@ function SteelAnalysis({periods,dockets,wbs,edit,savePeriods,allPeriods,raiseAct
     <div style={{marginTop:12}}><button className="btn btn-pri" onClick={onGoPoints}>Go to Financial points</button></div></div>;
   var p=periods.find(function(q){return q.id===pid;})||periods[0];
   var f=steelFigures(p,dockets,wbs);
+  var sSite=steelStdSite(f),sAll=steelStdOverall(f);
   var late=steelLateDockets(p,dockets);
   var frozenDrift=p.frozen&&(Math.abs(p.frozen.delivered-f.delivered)>0.5||(p.frozen.purchased!==undefined&&Math.abs(p.frozen.purchased-f.purchased)>0.5));
-  var col=steelVarColour(f.variancePct);
-  var flagged=f.variancePct!==null&&(f.variancePct<0||f.variancePct>STEEL_WARN_PCT);
+  var flagged=f.variancePct!==null&&Math.abs(f.variancePct)>STEEL_WARN_PCT;
   var procFlagged=f.procs.filter(function(r){return r.lossPct!==null&&(r.lossPct<0||r.lossPct>STEEL_PROC_WARN_PCT);});
 
   function raise(){
-    var id=raiseAction("Steel reconciliation at financial point "+fmtDate(p.date)+" — site "+steelFmtPct(f.variancePct)+(procFlagged.length?", processing loss out of range":"")+" — investigate",
-      "Site: delivered "+steelFmtT(f.delivered)+" t, stock "+steelFmtT(f.stock)+" t, consumed "+steelFmtT(f.consumed)+" t, theoretical "+steelFmtT(f.theo)+" t."
-      +f.procs.map(function(r){return" "+r.name+": issued "+steelFmtT(r.issued)+" t, returned "+steelFmtT(r.returned)+" t, stock "+(r.stock===null?"not declared":steelFmtT(r.stock)+" t")+", loss "+steelFmtPct(r.lossPct)+".";}).join(""));
+    var id=raiseAction("Steel reconciliation at financial point "+fmtDate(p.date)+" — site loss / gain "+steelFmtPct(f.variancePct)+(procFlagged.length?", processing loss out of range":"")+" — investigate",
+      "Site: budget "+steelFmtT(f.budget)+" t, earned "+steelFmtT(f.theo)+" t, delivered "+steelFmtT(f.delivered)+" t, stock "+steelFmtT(f.stock)+" t, consumed "+steelFmtT(f.consumed)+" t, loss / gain "+steelFmtSigned(f.variance)+" t, EOS "+steelStdTxt(sSite,"EOS")+" t, var EOS "+steelStdTxt(sSite,"VE")+" t."
+      +f.procs.map(function(r){return" "+r.name+": issued "+steelFmtT(r.issued)+" t, returned "+steelFmtT(r.returned)+" t, stock "+(r.stock===null?"not declared":steelFmtT(r.stock)+" t")+", loss / gain "+steelFmtPct(r.lgPct)+".";}).join(""));
     savePeriods(allPeriods.map(function(q){return q.id===p.id?Object.assign({},q,{actionRef:id}):q;}));
   }
 
   var hist=periods.slice().reverse().map(function(q){return{p:q,f:steelFigures(q,dockets,wbs)};});
+  var R={textAlign:"right"};
+  // per diameter: standard columns; consumed (and so loss / gain, EOS) only when the data behind it is split
+  var diaItems=f.rows.map(function(r){return{key:r.cat,label:<b>{r.cat}</b>,s:steelStdCat(r),sub:"delivered "+steelFmtT(r.delivered)+" t · stock "+(r.stock===null?"—":steelFmtT(r.stock)+" t")};});
+  if(f.delUnsplit>0||f.theoUnsplit>0||f.budUnsplit>0)diaItems.push({key:"_un",label:<span style={{color:"#888"}}>{STEEL_UNSPLIT}</span>,s:steelStd({B:f.budUnsplit,E:f.theoUnsplit,R:null,RR:f.rtsUnsplit}),sub:"delivered "+steelFmtT(f.delUnsplit)+" t"});
+  diaItems.push({key:"_tot",label:"Total",s:sSite,bold:true});
+  var histItems=hist.slice().reverse().map(function(h){var o=steelStdOverall(h.f);
+    return{key:h.p.id,label:<b>{fmtDate(h.p.date)}</b>,sub:(h.p.label?h.p.label+" · ":"")+(h.p.status==="validated"?"✓ validated":"draft"),s:steelStdSite(h.f),hl:h.p.id===p.id,
+      onClick:function(){setPid(h.p.id);},
+      extra:[<span style={{fontWeight:700,color:o?steelLossCol(o.VE):"#888"}} title="Overall JV balance (site + processors): var EOS">{o?steelStdTxt(o,"VE")+" t · "+steelStdTxt(o,"VEp"):"—"}</span>]};});
   return <div>
     <div style={{display:"flex",gap:10,alignItems:"center",flexWrap:"wrap",marginBottom:12}}>
       <select value={p.id} onChange={function(e){setPid(e.target.value);}} style={{minWidth:220}}>
@@ -372,7 +482,7 @@ function SteelAnalysis({periods,dockets,wbs,edit,savePeriods,allPeriods,raiseAct
         <input type="checkbox" checked={byDia} onChange={function(){setByDia(!byDia);}}/> By diameter
       </label>
       <div style={{flex:1}}/>
-      <button className="btn btn-sm" onClick={function(){steelOpenReport(p,f,hist);}}>Report</button>
+      <button className="btn btn-sm" onClick={function(){steelOpenReport(p,f,hist,wbs);}}>Report</button>
       {edit&&(flagged||procFlagged.length>0)&&!p.actionRef&&<button className="btn btn-sm" onClick={raise}>⚑ Raise action</button>}
       {p.actionRef&&<span className="pill" style={{background:"#fff3e0",color:"#ef6c00"}}>⚑ action raised</span>}
     </div>
@@ -384,97 +494,55 @@ function SteelAnalysis({periods,dockets,wbs,edit,savePeriods,allPeriods,raiseAct
       ⚠ The register changed since validation: delivered on site was {steelFmtT(p.frozen.delivered)} t and is now {steelFmtT(f.delivered)} t{p.frozen.purchased!==undefined?", purchased was "+steelFmtT(p.frozen.purchased)+" t and is now "+steelFmtT(f.purchased)+" t":""}. The figures below are today's.
     </div>}
 
-    <div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:12}}>
-      <SteelBig label="Delivered on site" kg={f.delivered} sub={f.nDockets+" docket"+(f.nDockets===1?"":"s")+" to "+fmtDate(p.date)}/>
-      <SteelBig label="Site stock" kg={f.stock} sub="counted"/>
-      <SteelBig label="Consumed" kg={f.consumed} sub="delivered − stock" colour={f.consumed<0?"#b3302a":null}/>
-      <SteelBig label="Theoretical" kg={f.theo} sub="progress × WBS"/>
-      <SteelBig label="Variance" kg={f.variance} colour={col} sub={steelFmtPct(f.variancePct)+" of theoretical"}/>
-    </div>
+    <div style={{fontSize:12.5,color:"#555",marginBottom:8}}>Delivered on site <b>{steelFmtT(f.delivered)} t</b> ({f.nDockets} docket{f.nDockets===1?"":"s"} to {fmtDate(p.date)}) − site stock <b>{steelFmtT(f.stock)} t</b> = consumed <b style={{color:f.consumed<0?"#b3302a":undefined}}>{steelFmtT(f.consumed)} t</b></div>
+    <SteelStdStrip s={sSite} title="Site — analysis vs budget" note="every variance = reference − real: < 0 loss (red), > 0 gain (green)"/>
+    {f.nRtsMissing>0&&<div style={{fontSize:12,color:"#b35c00",marginBottom:8}}>⚠ {f.nRtsMissing} WBS line{f.nRtsMissing>1?"s":""} with budget left and no real remain typed (counted 0) — <a href="#" onClick={function(e){e.preventDefault();onGoPoints();}}>type it in the financial point</a>.</div>}
     {f.consumed<0&&<div className="card" style={{borderColor:"#ef9a9a",background:"#fff5f5",fontSize:12}}>Stock above delivered: a docket is missing from the register, or the stock count is wrong.</div>}
-    {flagged&&f.variancePct<0&&<div style={{fontSize:12,color:"#b3302a",marginBottom:10}}>Consumed is <b>below</b> theoretical: progress overstated, a docket missing, or stock overcounted.</div>}
-    {flagged&&f.variancePct>STEEL_WARN_PCT&&<div style={{fontSize:12,color:"#ef6c00",marginBottom:10}}>Waste above {STEEL_WARN_PCT}%: off-cuts, losses, or progress under-declared.</div>}
+    {flagged&&f.variancePct<0&&<div style={{fontSize:12,color:"#b3302a",marginBottom:10}}>Loss above {STEEL_WARN_PCT}% of earned: off-cuts, losses, or progress under-declared.</div>}
+    {flagged&&f.variancePct>0&&<div style={{fontSize:12,color:"#1e6b3a",marginBottom:10}}>Gain above {STEEL_WARN_PCT}% of earned — check it: progress overstated, a docket missing, or stock overcounted.</div>}
 
-    {byDia&&<div style={{marginBottom:16}}>
-      {!f.splitComplete&&<div style={{fontSize:12,color:"#888",marginBottom:6}}>Per-diameter consumption and variance need every figure split. Missing: {f.why.join("; ")}.</div>}
-      <table className="tbl">
-        <thead><tr><th>Category</th><th style={{textAlign:"right"}}>Delivered t</th><th style={{textAlign:"right"}}>Stock t</th><th style={{textAlign:"right"}}>Consumed t</th><th style={{textAlign:"right"}}>Theoretical t</th><th style={{textAlign:"right"}}>Variance</th></tr></thead>
-        <tbody>
-          {f.rows.map(function(r){
-            return <tr key={r.cat}>
-              <td><b>{r.cat}</b></td>
-              <td style={{textAlign:"right"}}>{steelFmtT(r.delivered)}</td>
-              <td style={{textAlign:"right"}}>{r.stock===null?"—":steelFmtT(r.stock)}</td>
-              <td style={{textAlign:"right"}}>{r.consumed===null?"—":steelFmtT(r.consumed)}</td>
-              <td style={{textAlign:"right"}}>{steelFmtT(r.theo)}</td>
-              <td style={{textAlign:"right",fontWeight:700,color:steelVarColour(r.variancePct)}}>{r.variance===null?"—":steelFmtT(r.variance)+" t · "+steelFmtPct(r.variancePct)}</td>
-            </tr>;
-          })}
-          {(f.delUnsplit>0||f.theoUnsplit>0)&&<tr><td style={{color:"#888"}}>{STEEL_UNSPLIT}</td><td style={{textAlign:"right",color:"#888"}}>{steelFmtT(f.delUnsplit)}</td><td/><td/><td style={{textAlign:"right",color:"#888"}}>{steelFmtT(f.theoUnsplit)}</td><td/></tr>}
-        </tbody>
-      </table>
+    {byDia&&<div style={{marginBottom:6}}>
+      {!f.splitComplete&&<div style={{fontSize:12,color:"#888",marginBottom:6}}>Per-diameter consumption and loss / gain need every figure split. Missing: {f.why.join("; ")}.</div>}
+      <SteelStdTable title="Per diameter" note="real remain of each WBS spread over its budget breakdown" first="Category" items={diaItems}/>
     </div>}
 
     {f.procs.length>0&&<div style={{marginBottom:16}}>
       <div className="card-title" style={{fontSize:15}}>At processors <span style={{fontSize:12,fontWeight:400,color:"#888"}}>— JV steel issued as straight bars, returned to site as cut &amp; bend</span></div>
       <div style={{overflowX:"auto"}}><table className="tbl">
-        <thead><tr><th>Processor</th><th style={{textAlign:"right"}}>Issued t</th><th>Issued by Ø</th><th style={{textAlign:"right"}}>Returned t</th><th style={{textAlign:"right"}}>Balance t</th><th style={{textAlign:"right"}}>Declared stock t</th><th style={{textAlign:"right"}}>Processing loss</th></tr></thead>
+        <thead><tr><th>Processor</th><th style={R}>Issued t</th><th>Issued by Ø</th><th style={R}>Returned t</th><th style={R}>Balance t</th><th style={R}>Declared stock t</th><th style={R} title="Declared stock − balance: < 0 loss">Loss / gain</th></tr></thead>
         <tbody>{f.procs.map(function(r){
           return <tr key={r.key}>
             <td><b>{r.name}</b></td>
-            <td style={{textAlign:"right"}}>{steelFmtT(r.issued)}</td>
+            <td style={R}>{steelFmtT(r.issued)}</td>
             <td style={{fontSize:11,color:"#555"}}>{Object.keys(r.issuedCat).sort(function(a,b){return steelCatOrder(a)-steelCatOrder(b);}).map(function(c){return c+" "+steelFmtT(r.issuedCat[c]);}).join(" · ")}</td>
-            <td style={{textAlign:"right"}}>{steelFmtT(r.returned)}</td>
-            <td style={{textAlign:"right",fontWeight:700,color:r.balance<0?"#b3302a":undefined}}>{steelFmtT(r.balance)}</td>
-            <td style={{textAlign:"right"}}>{r.stock===null?<span style={{color:"#ef6c00"}}>not declared</span>:steelFmtT(r.stock)}</td>
-            <td style={{textAlign:"right",fontWeight:700,color:steelVarColour(r.lossPct,STEEL_PROC_WARN_PCT)}}>{r.loss===null?"—":steelFmtT(r.loss)+" t · "+steelFmtPct(r.lossPct)}</td>
+            <td style={R}>{steelFmtT(r.returned)}</td>
+            <td style={Object.assign({fontWeight:700,color:r.balance<0?"#b3302a":undefined},R)}>{steelFmtT(r.balance)}</td>
+            <td style={R}>{r.stock===null?<span style={{color:"#ef6c00"}}>not declared</span>:steelFmtT(r.stock)}</td>
+            <td style={Object.assign({fontWeight:700,color:steelVarColour(r.lgPct)},R)}>{r.lg===null?"—":steelFmtSigned(r.lg)+" t · "+steelFmtPct(r.lgPct)}</td>
           </tr>;
         })}</tbody>
       </table></div>
       {f.procs.some(function(r){return r.balance<0;})&&<div style={{fontSize:12,color:"#b3302a",marginTop:6}}>A negative balance means more cut &amp; bend came back than straight bars were issued: an issue docket is missing, or a stockist's cut &amp; bend was marked as made from JV steel.</div>}
-      {procFlagged.some(function(r){return r.lossPct<0;})&&<div style={{fontSize:12,color:"#b3302a",marginTop:6}}>A negative loss means the declared stock is higher than what can still be there.</div>}
+      {procFlagged.some(function(r){return r.lossPct<0;})&&<div style={{fontSize:12,color:"#b3302a",marginTop:6}}>A gain at a processor means the declared stock is higher than what can still be there.</div>}
     </div>}
 
-    {f.procs.length>0&&<div className="card" style={{marginBottom:16}}>
-      <div className="card-title" style={{fontSize:15}}>Overall JV balance <span style={{fontSize:12,fontWeight:400,color:"#888"}}>— including processing at the processors</span></div>
-      {f.overall
-        ?<div style={{display:"flex",gap:10,flexWrap:"wrap"}}>
-          <SteelBig label="Purchased" kg={f.overall.purchased} sub="mills + stockists"/>
-          <SteelBig label="All stock" kg={f.overall.stock} sub="site + processors"/>
-          <SteelBig label="Consumed" kg={f.overall.consumed} sub="incl. processing loss"/>
-          <SteelBig label="Theoretical" kg={f.theo}/>
-          <SteelBig label="Variance" kg={f.overall.variance} colour={steelVarColour(f.overall.variancePct)} sub={steelFmtPct(f.overall.variancePct)+" of theoretical"}/>
-        </div>
-        :<div style={{fontSize:12,color:"#ef6c00"}}>Needs the stock declared by {f.missingProcStock.join(", ")} at this point (🗓 Financial points).</div>}
-    </div>}
+    {f.procs.length>0&&(f.overall
+      ?<SteelStdStrip s={sAll} bg="#f2f0ec" title="Overall JV balance — site + processors" note={"purchased "+steelFmtT(f.overall.purchased)+" t − all stock "+steelFmtT(f.overall.stock)+" t = consumed incl. processing loss"}/>
+      :<div className="card" style={{fontSize:12,color:"#ef6c00",marginBottom:16}}>Overall JV balance: needs the stock declared by {f.missingProcStock.join(", ")} at this point (🗓 Financial points).</div>)}
 
     {hist.length>1&&<SteelChart hist={hist}/>}
-    <table className="tbl">
-      <thead><tr><th>Point</th><th>Status</th><th style={{textAlign:"right"}}>Delivered</th><th style={{textAlign:"right"}}>Stock</th><th style={{textAlign:"right"}}>Consumed</th><th style={{textAlign:"right"}}>Theoretical</th><th style={{textAlign:"right"}}>Site variance</th><th style={{textAlign:"right"}}>Overall</th></tr></thead>
-      <tbody>{hist.slice().reverse().map(function(h){
-        return <tr key={h.p.id} onClick={function(){setPid(h.p.id);}} style={{cursor:"pointer",background:h.p.id===p.id?"#faf6ea":undefined}}>
-          <td><b>{fmtDate(h.p.date)}</b>{h.p.label?" · "+h.p.label:""}</td>
-          <td>{h.p.status==="validated"?"✓":"draft"}</td>
-          <td style={{textAlign:"right"}}>{steelFmtT(h.f.delivered)}</td>
-          <td style={{textAlign:"right"}}>{steelFmtT(h.f.stock)}</td>
-          <td style={{textAlign:"right"}}>{steelFmtT(h.f.consumed)}</td>
-          <td style={{textAlign:"right"}}>{steelFmtT(h.f.theo)}</td>
-          <td style={{textAlign:"right",fontWeight:700,color:steelVarColour(h.f.variancePct)}}>{steelFmtT(h.f.variance)} t · {steelFmtPct(h.f.variancePct)}</td>
-          <td style={{textAlign:"right",color:h.f.overall?steelVarColour(h.f.overall.variancePct):"#888"}}>{h.f.overall?steelFmtPct(h.f.overall.variancePct):"—"}</td>
-        </tr>;
-      })}</tbody>
-    </table>
+    <SteelStdTable title="Loss / gain of steel, per financial point" note="site · click a line to open it" first="Point" items={histItems} extraHead={["Overall var EOS"]}/>
   </div>;
 }
 
-// Cumulative delivered / consumed / theoretical across the financial points. Plain SVG.
+// Cumulative delivered / consumed / earned across the financial points. Plain SVG.
 function SteelChart({hist}){
   var W=720,H=200,L=44,R=10,T=12,B=26;
   var max=Math.max.apply(null,hist.map(function(h){return Math.max(h.f.delivered,h.f.consumed,h.f.theo);}).concat([1]));
   var x=function(i){return L+(hist.length===1?0:i*(W-L-R)/(hist.length-1));};
   var y=function(v){return T+(H-T-B)*(1-v/max);};
   var line=function(key){return hist.map(function(h,i){return x(i)+","+y(Math.max(0,h.f[key]));}).join(" ");};
-  var S=[["delivered","#0f5299","Delivered"],["consumed","#14171c","Consumed"],["theo","#c9a84c","Theoretical"]];
+  var S=[["delivered","#0f5299","Delivered"],["consumed","#14171c","Consumed"],["theo","#c9a84c","Earned"]];
   return <div className="card" style={{overflowX:"auto"}}>
     <svg viewBox={"0 0 "+W+" "+H} style={{width:"100%",minWidth:480,height:"auto"}}>
       {[0,.5,1].map(function(g){return <g key={g}><line x1={L} x2={W-R} y1={y(max*g)} y2={y(max*g)} stroke="#eee"/><text x={L-6} y={y(max*g)+3} fontSize="9" textAnchor="end" fill="#888">{steelFmtT(max*g)}</text></g>;})}
@@ -502,16 +570,20 @@ function SteelPoints({periods,allPeriods,savePeriods,dockets,wbs,edit,isAdmin}){
       {edit&&<button className="btn btn-pri btn-sm" onClick={create} disabled={!wbs.length} title={wbs.length?"":"Create the steel WBS lines first"}>+ New financial point</button>}
     </div>
     {!periods.length?<div className="empty"><div className="empty-ico">🗓</div><div className="empty-txt">{wbs.length?"No financial point yet.":"Start with the 🧱 WBS tab: progress is entered against its lines."}</div></div>:
-    <table className="tbl"><thead><tr><th>Date</th><th>Label</th><th>Status</th><th style={{textAlign:"right"}}>Delivered</th><th style={{textAlign:"right"}}>Stock</th><th style={{textAlign:"right"}}>Site variance</th><th style={{textAlign:"right"}}>Overall</th><th>Entered by</th></tr></thead>
+    <table className="tbl"><thead><tr><th>Date</th><th>Label</th><th>Status</th><th style={{textAlign:"right"}}>Delivered</th><th style={{textAlign:"right"}}>Stock</th><th style={{textAlign:"right"}}>Consumed</th><th style={{textAlign:"right"}}>Earned</th><th style={{textAlign:"right"}}>Loss / gain</th><th style={{textAlign:"right"}}>EOS</th><th style={{textAlign:"right"}}>Var EOS</th><th style={{textAlign:"right"}}>Overall var EOS</th><th>Entered by</th></tr></thead>
       <tbody>{periods.map(function(p){
-        var f=steelFigures(p,dockets,wbs);
+        var f=steelFigures(p,dockets,wbs),st=steelStdSite(f),ov=steelStdOverall(f);
         return <tr key={p.id} onClick={function(){setOpenId(p.id);}} style={{cursor:"pointer"}}>
           <td><b>{fmtDate(p.date)}</b></td><td>{p.label}</td>
           <td>{p.status==="validated"?<span className="pill" style={{background:"#e6f2e9",color:"#1e6b3a"}}>✓ validated</span>:<span className="pill" style={{background:"#faf3e0",color:"#b35c00"}}>draft</span>}</td>
           <td style={{textAlign:"right"}}>{steelFmtT(f.delivered)} t</td>
           <td style={{textAlign:"right"}}>{steelFmtT(f.stock)} t</td>
-          <td style={{textAlign:"right",fontWeight:700,color:steelVarColour(f.variancePct)}}>{steelFmtPct(f.variancePct)}</td>
-          <td style={{textAlign:"right",color:f.overall?steelVarColour(f.overall.variancePct):"#888"}}>{f.overall?steelFmtPct(f.overall.variancePct):f.procs.length?"stock missing":"—"}</td>
+          <td style={{textAlign:"right"}}>{steelFmtT(f.consumed)} t</td>
+          <td style={{textAlign:"right"}}>{steelFmtT(f.theo)} t</td>
+          <td style={{textAlign:"right",fontWeight:700,color:steelLossCol(st.LG)}}>{steelStdTxt(st,"LG")} t · {steelStdTxt(st,"LGp")}</td>
+          <td style={{textAlign:"right",fontWeight:700}}>{steelStdTxt(st,"EOS")} t{f.nRtsMissing?<div style={{fontSize:10,fontWeight:400,color:"#b35c00"}}>{f.nRtsMissing} RTS to type</div>:null}</td>
+          <td style={{textAlign:"right",fontWeight:700,color:steelLossCol(st.VE)}}>{steelStdTxt(st,"VE")} t · {steelStdTxt(st,"VEp")}</td>
+          <td style={{textAlign:"right",color:ov?steelLossCol(ov.VE):"#888"}}>{ov?steelStdTxt(ov,"VE")+" t · "+steelStdTxt(ov,"VEp"):f.procs.length?"stock missing":"—"}</td>
           <td>{(p.enteredBy||"").split(",")[0]}</td>
         </tr>;
       })}</tbody></table>}
@@ -528,12 +600,22 @@ function SteelPointEditor({period,allPeriods,savePeriods,dockets,wbs,edit,isAdmi
   var canType=edit&&!locked;
   function set(patch){setD(Object.assign({},d,patch));setDirty(true);}
   function setPct(id,v){var pr=Object.assign({},d.progress||{});if(v===""||v===null)delete pr[id];else pr[id]=Math.max(0,Math.min(100,Number(v)));set({progress:pr});}
+  function setRts(id,v){var r=Object.assign({},d.rts||{});if(v===""||v===null)delete r[id];else r[id]=Math.max(0,Number(v)||0);set({rts:r});}
+  function setNote(id,v){var n=Object.assign({},d.notes||{});if(v)n[id]=v;else delete n[id];set({notes:n});}
+  // ⇩ Fill RTS real: the budget remain (budget − earned) copied into EVERY line, then each one is adjusted
+  function fillRts(){
+    var typed=wbs.filter(function(w){return steelRtsHas(d,w.id);}).length;
+    if(typed&&!confirm("Replace the "+typed+" real remain already typed with the budget remain of each line?"))return;
+    var r={};wbs.forEach(function(w){r[w.id]=Math.max(0,Math.round(steelWbsKg(w)*(1-steelPct(d,w.id)/100)));});
+    set({rts:r});
+  }
   var f=steelFigures(d,dockets,wbs);
   var prev=steelPrevPeriod(d,allPeriods);
   var lastValidated=null;
   allPeriods.forEach(function(q){if(q.id!==d.id&&q.status==="validated"&&(!lastValidated||q.date>lastValidated.date))lastValidated=q;});
   var beforeValidated=lastValidated&&d.date<=lastValidated.date&&!locked;
   var sameDate=allPeriods.some(function(q){return q.id!==d.id&&q.date===d.date;});
+  var sSite=steelStdSite(f);
   var drops=wbs.filter(function(w){return prev&&steelPct(d,w.id)<steelPct(prev,w.id);});
   var zonesInWbs=[...new Set(wbs.map(function(w){return w.zone;}).filter(Boolean))].sort();
   var shown=wbs.filter(function(w){return !zoneF||w.zone===zoneF;});
@@ -549,7 +631,7 @@ function SteelPointEditor({period,allPeriods,savePeriods,dockets,wbs,edit,isAdmi
     var warn=f.missingProcStock.length?"\n\nNo stock declared yet for: "+f.missingProcStock.join(", ")+". The overall balance will stay blank.":"";
     if(!confirm("Validate the financial point of "+fmtDate(d.date)+"?\nIt is then locked; only the admin can reopen it."+warn))return;
     persist({status:"validated",validatedBy:window._currentUser?window._currentUser.name:"",validatedAt:new Date().toISOString(),
-      frozen:{delivered:f.delivered,stock:f.stock,consumed:f.consumed,theo:f.theo,purchased:f.purchased,
+      frozen:{delivered:f.delivered,stock:f.stock,consumed:f.consumed,theo:f.theo,purchased:f.purchased,budget:f.budget,rtsReal:f.rtsReal,
         procs:f.procs.map(function(r){return{key:r.key,issued:r.issued,returned:r.returned,stock:r.stock};})}});
   }
   function reopen(){if(confirm("Reopen this financial point? It goes back to draft."))persist({status:"draft",validatedBy:"",validatedAt:"",frozen:null});}
@@ -564,7 +646,7 @@ function SteelPointEditor({period,allPeriods,savePeriods,dockets,wbs,edit,isAdmi
       <button className="btn btn-sm" onClick={close}>← Back</button>
       <div className="card-title" style={{margin:0}}>Financial point</div>
       <div style={{flex:1}}/>
-      {canType&&<button className="btn btn-pri btn-sm" disabled={!dirty} onClick={function(){persist();}}>Save</button>}
+      {edit&&(canType||dirty)&&<button className="btn btn-pri btn-sm" disabled={!dirty} onClick={function(){persist();}}>Save</button>}
       {isAdmin&&!locked&&<button className="btn btn-gold btn-sm" disabled={dirty} title={dirty?"Save first":""} onClick={validate}>✓ Validate</button>}
       {isAdmin&&locked&&<button className="btn btn-sm" onClick={reopen}>Reopen</button>}
       {(isAdmin||(edit&&!locked&&window._ppMayDelete))&&<button className="btn btn-danger btn-sm" onClick={remove}>🗑</button>}
@@ -599,9 +681,9 @@ function SteelPointEditor({period,allPeriods,savePeriods,dockets,wbs,edit,isAdmi
       <div className="card-title" style={{margin:0,fontSize:15}}>Stock at processors</div>
       <div style={{fontSize:12,color:"#888",marginBottom:8}}>JV steel still at each processor on {fmtDate(d.date)}, as they declare it. Leave empty if not declared: the processing loss and the overall balance then stay blank.</div>
       <table className="tbl">
-        <thead><tr><th>Processor</th><th style={{textAlign:"right"}}>Issued t</th><th style={{textAlign:"right"}}>Returned t</th><th style={{textAlign:"right"}}>Balance t</th><th style={{textAlign:"right"}}>Declared stock (kg)</th><th style={{textAlign:"right"}}>Loss</th></tr></thead>
+        <thead><tr><th>Processor</th><th style={{textAlign:"right"}}>Issued t</th><th style={{textAlign:"right"}}>Returned t</th><th style={{textAlign:"right"}}>Balance t</th><th style={{textAlign:"right"}}>Declared stock (kg)</th><th style={{textAlign:"right"}} title="Declared stock − balance: < 0 loss">Loss / gain</th></tr></thead>
         <tbody>{Object.keys(allProcs).sort().map(function(k){
-          var r=f.procs.find(function(x){return x.key===k;})||{issued:0,returned:0,balance:0,stock:null,loss:null,lossPct:null};
+          var r=f.procs.find(function(x){return x.key===k;})||{issued:0,returned:0,balance:0,stock:null,loss:null,lossPct:null,lg:null,lgPct:null};
           var has=Object.prototype.hasOwnProperty.call(d.procStock||{},k);
           return <tr key={k}>
             <td><b>{allProcs[k]}</b></td>
@@ -610,7 +692,7 @@ function SteelPointEditor({period,allPeriods,savePeriods,dockets,wbs,edit,isAdmi
             <td style={{textAlign:"right",fontWeight:700}}>{steelFmtT(r.balance)}</td>
             <td style={{textAlign:"right"}}><input type="number" min="0" step="1" disabled={!canType} value={has?d.procStock[k]:""} placeholder="not declared"
               onChange={function(e){setProcStock(k,e.target.value===""?null:Math.max(0,Number(e.target.value)||0));}} style={{width:120,textAlign:"right"}}/></td>
-            <td style={{textAlign:"right",fontWeight:700,color:steelVarColour(r.lossPct,STEEL_PROC_WARN_PCT)}}>{r.loss===null?"—":steelFmtT(r.loss)+" t · "+steelFmtPct(r.lossPct)}</td>
+            <td style={{textAlign:"right",fontWeight:700,color:steelVarColour(r.lgPct)}}>{r.lg===null?"—":steelFmtSigned(r.lg)+" t · "+steelFmtPct(r.lgPct)}</td>
           </tr>;
         })}</tbody>
       </table>
@@ -618,30 +700,52 @@ function SteelPointEditor({period,allPeriods,savePeriods,dockets,wbs,edit,isAdmi
 
     <div className="card">
       <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:8,flexWrap:"wrap"}}>
-        <div className="card-title" style={{margin:0,fontSize:15}}>Progress per WBS line</div>
+        <div className="card-title" style={{margin:0,fontSize:15}}>Progress &amp; remain per WBS line</div>
         <span style={{fontSize:12,color:"#888"}}>{prev?"previous point: "+fmtDate(prev.date):"first point"}</span>
         <div style={{flex:1}}/>
+        {canType&&<button className="btn btn-sm" onClick={fillRts} title="Copies the budget remain (budget − earned) into the real remain of every line; then adjust each one">⇩ Fill RTS real</button>}
         {zonesInWbs.length>1&&<select value={zoneF} onChange={function(e){setZoneF(e.target.value);}}><option value="">All zones</option>{zonesInWbs.map(function(z){return <option key={z}>{z}</option>;})}</select>}
       </div>
       {drops.length>0&&<div style={{fontSize:12,color:"#ef6c00",marginBottom:6}}>⚠ {drops.length} line{drops.length>1?"s":""} below the previous point: {drops.map(function(w){return w.code||w.description;}).join(", ")}.</div>}
-      <div style={{overflowX:"auto"}}><table className="tbl">
-        <thead><tr><th>Code</th><th>Description</th><th>Zone</th><th style={{textAlign:"right"}}>Theoretical t</th><th style={{textAlign:"right"}}>Previous</th><th style={{textAlign:"right"}}>Progress %</th><th style={{textAlign:"right"}}>Earned t</th></tr></thead>
+      {f.nRtsMissing>0&&<div style={{fontSize:12,color:"#b35c00",marginBottom:6}}>⚠ {f.nRtsMissing} line{f.nRtsMissing>1?"s":""} with budget left and no real remain typed (orange “to type”, counted 0 in the EOS).</div>}
+      <div style={{overflowX:"auto"}}><table className="tbl" style={{fontSize:12}}>
+        <thead><tr><th>Code</th><th>Description</th><th>Zone</th><th style={{textAlign:"right",background:STEEL_HB}}>Budget t</th><th style={{textAlign:"right"}}>Prev. %</th><th style={{textAlign:"right",background:STEEL_HB}}>Progress %</th><th style={{textAlign:"right",background:STEEL_HB}}>Earned t</th><th style={{textAlign:"right",background:STEEL_HB}}>Budget remain t</th><th style={{textAlign:"right",background:STEEL_HB}} title="Remain to be spent, real, typed by hand (kg)">Real remain (kg)</th><th style={{textAlign:"right",background:STEEL_HB}} title="Budget remain − real remain: < 0 more steel to place than the budget left">Var on the remain t</th><th>Explanation</th></tr></thead>
         <tbody>{shown.map(function(w){
-          var pc=steelPct(d,w.id),pv=prev?steelPct(prev,w.id):0,has=(d.progress||{})[w.id]!==undefined;
+          var b=steelWbsKg(w),pc=steelPct(d,w.id),pv=prev?steelPct(prev,w.id):0,has=(d.progress||{})[w.id]!==undefined;
+          var br=b*(1-pc/100),hasR=steelRtsHas(d,w.id),rr=hasR?_stNum(d.rts[w.id]):null,miss=!hasR&&br>0.5;
+          var vr=hasR?br-rr:null,dp=pc-pv;
           return <tr key={w.id}>
             <td><b>{w.code}</b></td>
             <td>{w.description}{w.mesh&&<span className="pill" style={{marginLeft:6,background:"#eceae3",color:"#555"}}>mesh</span>}</td>
             <td>{w.zone}{w.level?" · "+w.level:""}</td>
-            <td style={{textAlign:"right"}}>{steelFmtT(steelWbsKg(w))}</td>
-            <td style={{textAlign:"right",color:"#888"}}>{prev?pv+"%":"—"}</td>
-            <td style={{textAlign:"right"}}><input type="number" min="0" max="100" step="1" disabled={!canType} value={has?pc:""} placeholder="0"
+            <td style={{textAlign:"right",background:STEEL_BG}}>{steelFmtT(b)}</td>
+            <td style={{textAlign:"right",color:"#888",whiteSpace:"nowrap"}}>{prev?pv+"%":"—"}{prev&&has&&Math.abs(dp)>0.001?<div style={{fontSize:10,color:dp<0?"#ef6c00":"#1e6b3a"}}>{(dp>0?"+":"")+(Math.round(dp*10)/10)} pts</div>:null}</td>
+            <td style={{textAlign:"right",background:STEEL_BG}}><input type="number" min="0" max="100" step="1" disabled={!canType} value={has?pc:""} placeholder={prev?String(pv):"0"}
               onChange={function(e){setPct(w.id,e.target.value);}}
-              style={{width:70,textAlign:"right",borderColor:prev&&pc<pv?"#ef6c00":undefined}}/></td>
-            <td style={{textAlign:"right"}}>{steelFmtT(steelWbsKg(w)*pc/100)}</td>
+              style={{width:64,textAlign:"right",borderColor:prev&&pc<pv?"#ef6c00":undefined}}/></td>
+            <td style={{textAlign:"right",background:STEEL_BG}}>{steelFmtT(b*pc/100)}</td>
+            <td style={{textAlign:"right",background:STEEL_BG}}>{steelFmtT(br)}</td>
+            <td style={{textAlign:"right",background:STEEL_BG}}><input type="number" min="0" step="1" disabled={!canType} value={hasR?d.rts[w.id]:""} placeholder={miss?"to type":""}
+              onChange={function(e){setRts(w.id,e.target.value);}}
+              title={hasR?steelFmtT(rr)+" t":""}
+              style={{width:92,textAlign:"right",borderColor:miss?"#ef6c00":undefined,background:miss?"#fff3e0":undefined}}/></td>
+            <td style={{textAlign:"right",background:STEEL_BG,fontWeight:700,color:steelLossCol(vr)}}>{steelFmtSigned(vr)}</td>
+            <td style={{minWidth:180}}><textarea rows={1} disabled={!edit} value={(d.notes||{})[w.id]||""} placeholder={edit?"explanation…":""}
+              onChange={function(e){setNote(w.id,e.target.value);}} style={{width:"100%",fontSize:12,resize:"vertical",minHeight:26}}/></td>
           </tr>;
         })}</tbody>
+        <tfoot><tr style={{fontWeight:700}}>
+          <td colSpan={3}>Total{zoneF?" ("+zoneF+")":""}</td>
+          {(function(){var B=0,E=0,RR=0,nR=0;shown.forEach(function(w){var b=steelWbsKg(w);B+=b;E+=b*steelPct(d,w.id)/100;if(steelRtsHas(d,w.id)){RR+=_stNum(d.rts[w.id]);nR++;}});
+            return [<td key="b" style={{textAlign:"right",background:STEEL_HB}}>{steelFmtT(B)}</td>,<td key="pv"/>,
+              <td key="p" style={{textAlign:"right",background:STEEL_HB}}>{B>0.5?(E/B*100).toFixed(1)+"%":"—"}</td>,
+              <td key="e" style={{textAlign:"right",background:STEEL_HB}}>{steelFmtT(E)}</td>,
+              <td key="br" style={{textAlign:"right",background:STEEL_HB}}>{steelFmtT(B-E)}</td>,
+              <td key="rr" style={{textAlign:"right",background:STEEL_HB}}>{steelFmtT(RR)} t</td>,
+              <td key="vr" style={{textAlign:"right",background:STEEL_HB,color:steelLossCol(B-E-RR)}}>{steelFmtSigned(B-E-RR)}</td>,<td key="n"/>];})()}
+        </tr></tfoot>
       </table></div>
-      <div style={{fontSize:13,marginTop:8}}>Theoretical consumed at this point: <b>{steelFmtT(f.theo)} t</b> · Variance <b style={{color:steelVarColour(f.variancePct)}}>{steelFmtT(f.variance)} t ({steelFmtPct(f.variancePct)})</b></div>
+      <div style={{marginTop:10}}><SteelStdStrip s={sSite} title="Site — standard figures at this point" note={"delivered "+steelFmtT(f.delivered)+" t − stock "+steelFmtT(f.stock)+" t = consumed"}/></div>
     </div>
     <div className="fg"><label>Note</label><textarea rows={2} value={d.note||""} disabled={!canType} onChange={function(e){set({note:e.target.value});}}/></div>
   </div>;
@@ -869,22 +973,27 @@ function SteelWbs({wbs,saveWbs,zones,edit,latest}){
   var parsed=paste!==null&&paste.trim()?steelParseWbsPaste(paste):[];
   return <div>
     <div className="filter-bar">
-      <span style={{fontSize:12,color:"#555"}}>{wbs.length} line{wbs.length===1?"":"s"} · theoretical <b>{steelFmtT(total)} t</b>{latest?" · earned at "+fmtDate(latest.date)+": "+steelFmtT(earned)+" t":""}</span>
+      <span style={{fontSize:12,color:"#555"}}>{wbs.length} line{wbs.length===1?"":"s"} · budget <b>{steelFmtT(total)} t</b>{latest?" · earned at "+fmtDate(latest.date)+": "+steelFmtT(earned)+" t · budget remain "+steelFmtT(total-earned)+" t":""}</span>
       <div style={{flex:1}}/>
       {edit&&<button className="btn btn-sm" onClick={function(){setPaste("");}}>Paste from Excel</button>}
       {edit&&<button className="btn btn-pri btn-sm" onClick={function(){setEditing(newSteelWbs());}}>+ WBS line</button>}
     </div>
     {!wbs.length?<div className="empty"><div className="empty-ico">🧱</div><div className="empty-txt">No steel WBS line yet. Paste them from the BOQ or the BBS summary.</div></div>:
     <div style={{overflowX:"auto"}}><table className="tbl">
-      <thead><tr><th>Code</th><th>Description</th><th>Zone</th><th>Level</th><th>Type</th><th style={{textAlign:"right"}}>Theoretical t</th><th style={{textAlign:"right"}}>Progress</th><th style={{textAlign:"right"}}>Earned t</th></tr></thead>
+      <thead><tr><th>Code</th><th>Description</th><th>Zone</th><th>Level</th><th>Type</th><th style={{textAlign:"right"}}>Budget t</th><th style={{textAlign:"right"}}>Progress</th><th style={{textAlign:"right"}}>Earned t</th><th style={{textAlign:"right"}}>Budget remain t</th><th style={{textAlign:"right"}} title="RTS real typed at the latest financial point">Real remain t</th><th style={{textAlign:"right"}}>Var on the remain t</th><th>Explanation</th></tr></thead>
       <tbody>{wbs.map(function(w){
-        var pc=latest?steelPct(latest,w.id):0;
+        var pc=latest?steelPct(latest,w.id):0,br=steelWbsKg(w)*(1-pc/100);
+        var hasR=!!latest&&steelRtsHas(latest,w.id),rr=hasR?_stNum(latest.rts[w.id]):0,miss=!!latest&&!hasR&&br>0.5;
         return <tr key={w.id} onClick={function(){setEditing(w);}} style={{cursor:"pointer"}}>
           <td><b>{w.code}</b></td><td>{w.description}</td><td>{w.zone}</td><td>{w.level}</td>
           <td>{w.mesh?"Welded mesh":w.bySplit?"Rebar · by Ø":"Rebar"}</td>
           <td style={{textAlign:"right"}}>{steelFmtT(steelWbsKg(w))}</td>
           <td style={{textAlign:"right"}}>{latest?pc+"%":"—"}</td>
           <td style={{textAlign:"right"}}>{steelFmtT(steelWbsKg(w)*pc/100)}</td>
+          <td style={{textAlign:"right"}}>{steelFmtT(br)}</td>
+          <td style={{textAlign:"right",color:miss?"#b35c00":undefined}}>{hasR?steelFmtT(rr):miss?"to type":"—"}</td>
+          <td style={{textAlign:"right",fontWeight:700,color:steelLossCol(hasR?br-rr:null)}}>{hasR?steelFmtSigned(br-rr):"—"}</td>
+          <td style={{fontSize:11,color:"#555",maxWidth:260}}>{latest&&(latest.notes||{})[w.id]||""}</td>
         </tr>;
       })}</tbody>
     </table></div>}
@@ -942,28 +1051,41 @@ function SteelWbsEditor({line,zones,edit,onSave,onDelete,onClose}){
 }
 
 // ---------------------------------------------------------------- report
-function steelOpenReport(p,f,hist){
+function steelOpenReport(p,f,hist,wbs){
   var E=typeof esc==="function"?esc:function(s){return String(s===undefined||s===null?"":s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});};
-  var td=function(v,b){return'<td style="text-align:right;'+(b?"font-weight:700;":"")+'">'+v+"</td>";};
-  var rows=f.rows.map(function(r){
-    return"<tr><td>"+E(r.cat)+"</td>"+td(steelFmtT(r.delivered))+td(r.stock===null?"—":steelFmtT(r.stock))+td(r.consumed===null?"—":steelFmtT(r.consumed))+td(steelFmtT(r.theo))+td(r.variance===null?"—":steelFmtT(r.variance)+" · "+steelFmtPct(r.variancePct),true)+"</tr>";
+  var td=function(v,b,col,bg){return'<td style="text-align:right;white-space:nowrap;'+(b?"font-weight:700;":"")+(col?"color:"+col+";":"")+(bg?"background:"+bg+";":"")+'">'+v+"</td>";};
+  // standard columns (STEEL_STD_COLS), same as the screen
+  var stdHead=function(first,extra){return"<tr><th>"+E(first)+"</th>"+STEEL_STD_COLS.map(function(c){return'<th style="background:#d6e3f6;text-align:right">'+E(c[1])+(c[0]!=="P"&&c[0]!=="LGp"&&c[0]!=="VEp"?" t":"")+"</th>";}).join("")+(extra||[]).map(function(x){return"<th>"+E(x)+"</th>";}).join("")+"</tr>";};
+  var stdRow=function(label,st,bold,extra){return"<tr"+(bold?' style="font-weight:700"':"")+"><td>"+label+"</td>"+STEEL_STD_COLS.map(function(c){var k=c[0];
+    return td(steelStdTxt(st,k)+(k==="RR"&&st&&st.nMiss?' <span style="color:#b35c00;font-weight:400">('+st.nMiss+" to type)</span>":""),bold||steelStdBold(k),steelStdCol(st,k),bold?"#d6e3f6":"#f3f7fd");}).join("")+(extra||[]).map(function(x){return"<td>"+x+"</td>";}).join("")+"</tr>";};
+  var sSite=steelStdSite(f),sAll=steelStdOverall(f);
+  var dia=f.rows.map(function(r){return stdRow(E(r.cat),steelStdCat(r));}).join("")
+    +((f.delUnsplit>0||f.theoUnsplit>0||f.budUnsplit>0)?stdRow(E(STEEL_UNSPLIT),steelStd({B:f.budUnsplit,E:f.theoUnsplit,R:null,RR:f.rtsUnsplit})):"")
+    +stdRow("Total",sSite,true);
+  var histRows=hist.map(function(h){var o=steelStdOverall(h.f);
+    return stdRow(E(fmtDate(h.p.date))+(h.p.label?" · "+E(h.p.label):"")+" <small>("+(h.p.status==="validated"?"validated":"draft")+")</small>",steelStdSite(h.f),false,
+      [o?'<b style="color:'+(steelLossCol(o.VE)||"inherit")+'">'+steelStdTxt(o,"VE")+" t · "+steelStdTxt(o,"VEp")+"</b>":"—"]);
   }).join("");
-  var histRows=hist.map(function(h){
-    return"<tr><td>"+E(fmtDate(h.p.date))+(h.p.label?" · "+E(h.p.label):"")+"</td><td>"+(h.p.status==="validated"?"validated":"draft")+"</td>"+td(steelFmtT(h.f.delivered))+td(steelFmtT(h.f.stock))+td(steelFmtT(h.f.consumed))+td(steelFmtT(h.f.theo))+td(steelFmtT(h.f.variance)+" · "+steelFmtPct(h.f.variancePct),true)+"</tr>";
+  var wbsRows=(wbs||[]).map(function(w){
+    var b=steelWbsKg(w),pc=steelPct(p,w.id),br=b*(1-pc/100),hasR=steelRtsHas(p,w.id),rr=hasR?_stNum(p.rts[w.id]):0,miss=!hasR&&br>0.5;
+    return"<tr><td>"+E(w.code)+"</td><td>"+E(w.description)+"</td><td>"+E(w.zone||"")+"</td>"+td(steelFmtT(b))+td(pc+"%")+td(steelFmtT(b*pc/100))+td(steelFmtT(br))
+      +td(hasR?steelFmtT(rr):miss?"to type":"—",false,miss?"#b35c00":null)+td(hasR?steelFmtSigned(br-rr):"—",true,hasR?steelLossCol(br-rr):null)
+      +"<td>"+E((p.notes||{})[w.id]||"")+"</td></tr>";
   }).join("");
-  var html='<style>body{font-family:"IBM Plex Sans",Arial,sans-serif;font-size:12px;color:#14171c;margin:24px}h1{font-size:20px;margin:0 0 4px}h2{font-size:14px;margin:22px 0 6px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #d9d5ca;padding:5px 8px}th{background:#f2f0eb;text-align:left;font-size:10px;text-transform:uppercase}.k{display:inline-block;border:1.5px solid #14171c;padding:8px 12px;margin:0 8px 8px 0;min-width:110px}.k b{display:block;font-size:18px}</style>'
+  var html='<style>body{font-family:"IBM Plex Sans",Arial,sans-serif;font-size:11px;color:#14171c;margin:24px}h1{font-size:20px;margin:0 0 4px}h2{font-size:14px;margin:22px 0 6px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #d9d5ca;padding:4px 6px}th{background:#f2f0eb;text-align:left;font-size:9.5px;text-transform:uppercase}tbody tr:nth-child(even) td{filter:brightness(.97)}@media print{thead{display:table-header-group}}</style>'
     +"<h1>Steel — financial point "+E(fmtDate(p.date))+(p.label?" · "+E(p.label):"")+"</h1>"
-    +"<div>Status: "+(p.status==="validated"?"validated by "+E(p.validatedBy):"draft")+" · entered by "+E(p.enteredBy||"")+"</div><br/>"
-    +[["Delivered on site",f.delivered],["Site stock",f.stock],["Consumed",f.consumed],["Theoretical",f.theo],["Variance",f.variance]].map(function(k){return'<span class="k">'+k[0]+"<b>"+steelFmtT(k[1])+" t</b></span>";}).join("")
-    +"<div>Variance: <b>"+steelFmtPct(f.variancePct)+"</b> of theoretical · "+f.nDockets+" dockets up to this date</div>"
-    +(f.rows.length?"<h2>By diameter</h2>"+(f.splitComplete?"":"<div>Incomplete split: "+E(f.why.join("; "))+".</div>")
-      +"<table><tr><th>Category</th><th>Delivered t</th><th>Stock t</th><th>Consumed t</th><th>Theoretical t</th><th>Variance</th></tr>"+rows+"</table>":"")
-    +(f.procs.length?"<h2>At processors</h2><table><tr><th>Processor</th><th>Issued t</th><th>Returned t</th><th>Balance t</th><th>Declared stock t</th><th>Processing loss</th></tr>"
-      +f.procs.map(function(r){return"<tr><td>"+E(r.name)+"</td>"+td(steelFmtT(r.issued))+td(steelFmtT(r.returned))+td(steelFmtT(r.balance),true)+td(r.stock===null?"not declared":steelFmtT(r.stock))+td(r.loss===null?"—":steelFmtT(r.loss)+" · "+steelFmtPct(r.lossPct),true)+"</tr>";}).join("")+"</table>"
-      +"<h2>Overall JV balance</h2>"+(f.overall
-        ?"<table><tr><th>Purchased t</th><th>Stock site + processors t</th><th>Consumed t</th><th>Theoretical t</th><th>Variance</th></tr><tr>"+td(steelFmtT(f.overall.purchased))+td(steelFmtT(f.overall.stock))+td(steelFmtT(f.overall.consumed))+td(steelFmtT(f.theo))+td(steelFmtT(f.overall.variance)+" · "+steelFmtPct(f.overall.variancePct),true)+"</tr></table>"
-        :"<div>Not computed: no stock declared by "+E(f.missingProcStock.join(", "))+".</div>"):"")
-    +"<h2>History</h2><table><tr><th>Point</th><th>Status</th><th>Delivered t</th><th>Stock t</th><th>Consumed t</th><th>Theoretical t</th><th>Variance</th></tr>"+histRows+"</table>"
+    +"<div>Status: "+(p.status==="validated"?"validated by "+E(p.validatedBy):"draft")+" · entered by "+E(p.enteredBy||"")+"</div>"
+    +"<div>Delivered on site <b>"+steelFmtT(f.delivered)+" t</b> ("+f.nDockets+" dockets up to this date) − site stock <b>"+steelFmtT(f.stock)+" t</b> = consumed <b>"+steelFmtT(f.consumed)+" t</b>. Every variance = reference − real: &lt; 0 loss (red), &gt; 0 gain (green).</div>"
+    +"<h2>Site — analysis vs budget</h2><table>"+stdHead("")+stdRow("Site",sSite,true)+(sAll?stdRow("Overall JV (site + processors)",sAll,false):"")+"</table>"
+    +(f.nRtsMissing?'<div style="color:#b35c00">'+f.nRtsMissing+" WBS line(s) with budget left and no real remain typed (counted 0).</div>":"")
+    +(f.rows.length?"<h2>Per diameter</h2>"+(f.splitComplete?"":"<div>Incomplete split: "+E(f.why.join("; "))+".</div>")
+      +"<table>"+stdHead("Category")+dia+"</table>":"")
+    +(f.procs.length?"<h2>At processors</h2><table><tr><th>Processor</th><th>Issued t</th><th>Returned t</th><th>Balance t</th><th>Declared stock t</th><th>Loss / gain</th></tr>"
+      +f.procs.map(function(r){return"<tr><td>"+E(r.name)+"</td>"+td(steelFmtT(r.issued))+td(steelFmtT(r.returned))+td(steelFmtT(r.balance),true)+td(r.stock===null?"not declared":steelFmtT(r.stock))+td(r.lg===null?"—":steelFmtSigned(r.lg)+" · "+steelFmtPct(r.lgPct),true,r.lg===null?null:steelLossCol(r.lg))+"</tr>";}).join("")+"</table>"
+      +(f.overall?"<div>Overall JV: purchased "+steelFmtT(f.overall.purchased)+" t − stock site + processors "+steelFmtT(f.overall.stock)+" t = consumed "+steelFmtT(f.overall.consumed)+" t.</div>"
+        :"<div>Overall JV balance not computed: no stock declared by "+E(f.missingProcStock.join(", "))+".</div>"):"")
+    +(wbsRows?"<h2>Per WBS line</h2><table><tr><th>Code</th><th>Description</th><th>Zone</th><th>Budget t</th><th>Progress</th><th>Earned t</th><th>Budget remain t</th><th>Real remain t</th><th>Var on the remain t</th><th>Explanation</th></tr>"+wbsRows+"</table>":"")
+    +"<h2>Loss / gain of steel, per financial point</h2><table>"+stdHead("Point",["Overall var EOS"])+histRows+"</table>"
     +(p.note?"<h2>Note</h2><div>"+E(p.note)+"</div>":"");
   var title="STEEL - "+(p.date||"")+(p.label?" - "+p.label:"");
   if(typeof openReport==="function")openReport(title,html);
