@@ -2129,32 +2129,39 @@ var CON_STD_COLS=[
   ["B","Budget","Budget (theoretical m³), or the drawings quantities"],["P","Progress %","Physical progress typed at the cut-off"],
   ["E","Earned","Budget × progress %"],["R","Poured","Concrete poured up to the cut-off date"],
   ["LG","Loss / gain","Earned − poured: < 0 loss, > 0 gain"],["LGp","%","Loss / gain ÷ earned"],
-  ["BR","Budget remain","Budget − earned"],["RR","Real remain","Remain to be spent, real: typed by hand (RTS real)"],
-  ["VR","Var on the remain","Budget remain − real remain: < 0 more to pour than the budget left"],
+  ["BR","Budget remain","Budget − earned (no progress % typed: budget − poured, in grey)"],["RR","Real remain","Remain to be spent, real: typed by hand (RTS real)"],
+  ["VR","Var on the remain","Budget remain − real remain (\"to type\" counts 0): < 0 more to pour than the budget left"],
   ["EOS","EOS total","Poured + real remain"],["VE","Var EOS","Budget − EOS (= loss / gain + var on the remain)"],["VEp","% var","Var EOS ÷ budget"]];
 function conStdLabels(set){return CON_STD_COLS.map(function(c){var l=c[1];if(set==="d")l=l.replace(/^Budget remain$/,"Drawings remain").replace(/^Budget$/,"Drawings");return l;});}
 function conStd(r,set){
-  var d=set==="d";
+  // A WBS without drawings quantities is measured on its budget in the drawings analysis (same
+  // fallback as the RTS theo. on the drawings and the group progress, flag fb): both analyses then
+  // cover the same WBS, so the poured, the real remain and the EOS are the same in both blocks.
+  var fb=set==="d"&&!r.hasDwg,d=set==="d"&&!fb;
   // real remain: typed (on at least one type; the others count 0, as in the EOS), else 0 when nothing is left, else to type
   var RR=r.adjusted?r.rtsReal:r.rtsMissing?null:(r.rtsReal||0),miss=!r.adjusted&&!!r.rtsMissing;
-  if(d&&!r.hasDwg)return{na:true,R:r.real,P:r.hasPct?r.pct:null,RR:RR,rrMissing:miss,EOS:r.eac};
   var B=d?r.dwg:r.theo,P=r.hasPct?r.pct:null,E=P===null?null:(d?r.earnedDwg:r.earned),R=r.real;
-  var LG=E===null?null:E-R,BR=E===null?null:B-E;
-  var VR=BR!==null&&RR!==null?BR-RR:null;
-  var EOS=R+(r.rtsReal||0),VE=B-EOS;
-  return{B:B,P:P,E:E,R:R,LG:LG,LGp:E>CON_EPS?LG/E*100:null,BR:BR,RR:RR,rrMissing:miss,VR:VR,EOS:EOS,VE:VE,VEp:B>CON_EPS?VE/B*100:null};
+  // budget remain = budget − earned; without a % nothing is earned or measured, so the best figure
+  // left is budget − poured (brEst). The remain columns then always add up, on every row and in the
+  // totals: var on the remain = budget remain − real remain ("to type" counts 0, as in the EOS),
+  // EOS = poured + real remain, var EOS = budget − EOS = loss / gain + var on the remain.
+  var LG=E===null?null:E-R,BR=E===null?B-R:B-E;
+  var EOS=R+(r.rtsReal||0),VE=B-EOS,VR=BR-(RR||0);
+  return{B:B,P:P,E:E,R:R,LG:LG,LGp:E>CON_EPS?LG/E*100:null,BR:BR,brEst:E===null,RR:RR,rrMissing:miss,VR:VR,EOS:EOS,VE:VE,VEp:B>CON_EPS?VE/B*100:null,fb:fb};
 }
-// Totals of the standard columns: sums of the rows that have the figure; progress % = earned ÷ budget
-// of the rows with a %.
+// Totals of the standard columns. Every row counts in the budget, poured, budget remain, real remain,
+// var on the remain and EOS, so B − EOS = VE, BR − RR = VR, R + RR = EOS and LG + VR = VE hold on the
+// total line too (a row without % adds no loss / gain: its whole variance is on the remain).
+// Progress % = earned ÷ budget of the rows with a %.
 function conStdTot(rows,set){
-  var t={B:0,E:0,R:0,LG:0,BR:0,RR:0,VR:0,EOS:0,VE:0,bPct:0,n:0,nP:0,nVR:0,nMiss:0};
+  var t={B:0,E:0,R:0,LG:0,BR:0,RR:0,VR:0,EOS:0,VE:0,bPct:0,n:0,nP:0,nMiss:0,nEst:0,nFb:0};
   rows.forEach(function(r){var s=conStd(r,set);if(s.na)return;t.n++;
-    t.B+=s.B;t.R+=s.R;t.EOS+=s.EOS;t.VE+=s.VE;t.RR+=s.RR||0;if(s.rrMissing)t.nMiss++;
-    if(s.E!==null){t.nP++;t.E+=s.E;t.LG+=s.LG;t.BR+=s.BR;t.bPct+=s.B;}
-    if(s.VR!==null){t.nVR++;t.VR+=s.VR;}});
+    t.B+=s.B;t.R+=s.R;t.EOS+=s.EOS;t.VE+=s.VE;t.RR+=s.RR||0;t.BR+=s.BR;t.VR+=s.VR;if(s.rrMissing)t.nMiss++;
+    if(s.brEst)t.nEst++;if(s.fb)t.nFb++;
+    if(s.E!==null){t.nP++;t.E+=s.E;t.LG+=s.LG;t.bPct+=s.B;}});
   if(!t.n)return{na:true};
   return{B:t.B,P:t.bPct>CON_EPS?t.E/t.bPct*100:null,E:t.nP?t.E:null,R:t.R,LG:t.nP?t.LG:null,LGp:t.E>CON_EPS?t.LG/t.E*100:null,
-    BR:t.nP?t.BR:null,RR:t.RR,VR:t.nVR?t.VR:null,EOS:t.EOS,VE:t.VE,VEp:t.B>CON_EPS?t.VE/t.B*100:null,n:t.n,nP:t.nP,nMiss:t.nMiss};
+    BR:t.BR,RR:t.RR,VR:t.VR,EOS:t.EOS,VE:t.VE,VEp:t.B>CON_EPS?t.VE/t.B*100:null,n:t.n,nP:t.nP,nMiss:t.nMiss,nEst:t.nEst,nFb:t.nFb};
 }
 // Text of one standard figure (screen, report, Excel share it).
 function conStdTxt(s,k){
@@ -2165,7 +2172,7 @@ function conStdTxt(s,k){
   if(k==="LG"||k==="VR"||k==="VE")return (v>0?"+":"")+conFmt(v);
   return conFmt(v);
 }
-function conStdCol(s,k){if(!s||s.na)return null;if(k==="LG"||k==="LGp")return conLossCol(s.LG);if(k==="VR")return conLossCol(s.VR);if(k==="VE"||k==="VEp")return conLossCol(s.VE);if(k==="RR"&&s.rrMissing)return "#b35c00";return null;}
+function conStdCol(s,k){if(!s||s.na)return null;if(k==="LG"||k==="LGp")return conLossCol(s.LG);if(k==="VR")return conLossCol(s.VR);if(k==="VE"||k==="VEp")return conLossCol(s.VE);if(k==="RR"&&s.rrMissing)return "#b35c00";if(k==="BR"&&s.brEst)return "#888";if(s.fb&&(k==="B"||k==="E"||k==="BR"))return "#888";return null;}
 function conStdBold(k){return k==="LG"||k==="VE"||k==="EOS";}
 // The 12 standard figures in a row of small tiles, in the standard order (CON_STD_COLS).
 function ConStdStrip({s,set,title,bg,note}){
@@ -2178,7 +2185,9 @@ function ConStdStrip({s,set,title,bg,note}){
         return <div key={k} title={c[2]} style={{background:"#fff",borderRadius:6,padding:"5px 8px",border:"1px solid rgba(0,0,0,.06)"}}>
           <div style={{fontSize:9.5,fontWeight:700,letterSpacing:".04em",textTransform:"uppercase",color:"#777",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{lb[i]}</div>
           <div style={{fontSize:16,fontWeight:conStdBold(k)?800:600,color:col||"var(--ink)",fontVariantNumeric:"tabular-nums"}}>{conStdTxt(s,k)}</div>
-          {k==="RR"&&s.nMiss?<div style={{fontSize:10,color:"#b35c00"}}>{s.nMiss} WBS to type</div>:null}</div>;})}
+          {k==="RR"&&s.nMiss?<div style={{fontSize:10,color:"#b35c00"}}>{s.nMiss} WBS to type</div>:null}
+          {k==="BR"&&s.nEst?<div style={{fontSize:10,color:"#888"}} title="WBS without a progress %: budget − poured">{s.nEst} WBS without %</div>:null}
+          {k==="B"&&s.nFb?<div style={{fontSize:10,color:"#888"}} title="WBS without drawings quantities: measured on their budget">{s.nFb} WBS on budget</div>:null}</div>;})}
     </div>}
   </div>;
 }
@@ -2262,8 +2271,9 @@ function conGroupProgress(c,types,wbs,pours,whole){
   // The standard figures (CON_STD_COLS) of each group and of the total, vs budget and vs drawings.
   function std(B,E,R,RR,P,nMiss){
     if(!(B>CON_EPS))return{na:true};
-    var LG=E===null?null:E-R,BR=E===null?null:B-E,EOS=R+RR,VE=B-EOS;
-    return{B:B,P:P,E:E,R:R,LG:LG,LGp:E>CON_EPS?LG/E*100:null,BR:BR,RR:RR,VR:BR===null?null:BR-RR,EOS:EOS,VE:VE,VEp:VE/B*100,nMiss:nMiss};
+    // same rules as conStd: without a progress, budget remain = budget − poured; the remain columns add up
+    var LG=E===null?null:E-R,BR=E===null?B-R:B-E,EOS=R+RR,VE=B-EOS;
+    return{B:B,P:P,E:E,R:R,LG:LG,LGp:E>CON_EPS?LG/E*100:null,BR:BR,brEst:E===null,RR:RR,VR:BR-RR,EOS:EOS,VE:VE,VEp:VE/B*100,nMiss:nMiss};
   }
   groups.forEach(function(g){var P=g.pct===null?null:g.pct*100;
     g.stdB=std(g.budget,g.pct===null?null:g.budget*g.pct,g.poured,g.rr,P,g.nMiss);
@@ -2721,7 +2731,7 @@ function conCutoffXlsx(c,types,wbs,pours,gp){
   rows.forEach(function(r){st.forEach(function(t){var b=r.byType[t.id];if(!b||(b.theo<=CON_EPS&&b.real<=CON_EPS&&b.dwg<=CON_EPS))return;
     var h=r.hasPct,rr=b.adjusted?b.rtsReal:null,eos=b.real+(b.rtsReal||0);
     det.push({"Code":r.wbs.code,"Type":t.name,"Budget":r2(b.theo),"Progress %":h?r.pct:"","Earned":h?r2(b.earned):"","Poured":r2(b.real),"Loss / gain":h?r2(b.earned-b.real):"","%":h&&b.earned>CON_EPS?r2((b.earned-b.real)/b.earned*100):"",
-      "Budget remain":h?r2(b.theo-b.earned):"","Real remain":rr===null?"":r2(rr),"Var on the remain":h&&rr!==null?r2(b.theo-b.earned-rr):"","EOS total":r2(eos),"Var EOS":r2(b.theo-eos),"% var":b.theo>CON_EPS?r2((b.theo-eos)/b.theo*100):"",
+      "Budget remain":r2(h?b.theo-b.earned:b.theo-b.real),"Real remain":rr===null?"":r2(rr),"Var on the remain":r2((h?b.theo-b.earned:b.theo-b.real)-(b.rtsReal||0)),"EOS total":r2(eos),"Var EOS":r2(b.theo-eos),"% var":b.theo>CON_EPS?r2((b.theo-eos)/b.theo*100):"",
       "Drawings":b.dwg>CON_EPS?r2(b.dwg):""});});});
   var wb=window.XLSX.utils.book_new();
   window.XLSX.utils.book_append_sheet(wb,window.XLSX.utils.json_to_sheet(sum),"Per WBS");
