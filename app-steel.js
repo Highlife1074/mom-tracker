@@ -330,18 +330,245 @@ function _stParseNum(v){
   else s=s.replace(",",".");
   return _stNum(s);
 }
-// WBS pasted from Excel: code · description · zone · level · theoretical kg · mesh (Y/N)
-function steelParseWbsPaste(text){
-  var out=[];
-  (text||"").split(/\r?\n/).forEach(function(line){
-    if(!line.trim())return;
-    var c=line.split("\t");
-    var kg=_stParseNum(c[4]);
-    if(!c[0]&&!c[1])return;
-    if(!kg&&/kg|theor/i.test(line))return;      // header row
-    out.push(newSteelWbs({code:(c[0]||"").trim(),description:(c[1]||"").trim(),zone:(c[2]||"").trim(),level:(c[3]||"").trim(),theoKg:kg,mesh:/^(y|yes|o|oui|1|x|mesh)$/i.test((c[5]||"").trim())}));
+// ---------------------------------------------------------------- WBS import, columns of your choice
+// Any BOQ / BBS summary laid out any way (Excel / CSV file, or cells pasted): each column is
+// given a role by hand, guessed from its header and remembered per header (localStorage
+// pp_steel_wbsimp). Layouts, mixable:
+//   - one row per WBS with a theoretical total (+ a Type / mesh column);
+//   - one row per WBS with one column per diameter (Ø8 … Ø32, Mesh) → split by diameter;
+//   - one row per WBS × diameter (Diameter + Weight columns): rows with the same code
+//     (or description) make one WBS line; a row with no code / description = the line above.
+// A WBS already in the list with the same code (else same description) is updated, never
+// duplicated: its id — and so its progress and RTS on every financial point — is kept.
+var STEEL_WBSIMP_FIELDS=[
+  {k:"",l:"— ignore —"},
+  {k:"code",l:"Code"},{k:"description",l:"Description"},{k:"zone",l:"Zone"},{k:"level",l:"Level"},
+  {k:"type",l:"Type: mesh or rebar (Y/N, \"mesh\"…)"},
+  {k:"theoKg",l:"Theoretical total"},
+  {k:"dia",l:"Diameter of the row (Ø12, T16, Mesh…)"},{k:"kg",l:"Weight of the row"}
+].concat(STEEL_DIAMETERS.map(function(d){return{k:"d:Ø"+d,l:"Weight Ø"+d};})).concat([{k:"d:"+STEEL_MESH,l:"Weight mesh"}]);
+function steelImpKey(s){return String(s===undefined||s===null?"":s).normalize("NFD").replace(/[̀-ͯ]/g,"").toLowerCase().replace(/[^a-z0-9Ͱ-Ͽø]+/g," ").trim();}
+function steelImpText(v){return String(v===undefined||v===null?"":v).trim();}
+function steelImpNum(v){return typeof v==="number"?v:_stParseNum(v);}
+// "Ø12" / "T 12" / "12mm" / "Φ12" / "D12 (kg)" → "12" (only a known diameter)
+function steelImpDiaOf(s){
+  var m=/^(?:ø|o|φ|phi|t|d|y|h|b|hy|dia(?:meter)?|diam)?\s*(\d{1,2})\s*(?:mm)?(?:\s*(?:kg|t|tn|tons?))?$/i.exec(String(s||"").replace(/[()\[\]]/g," ").trim());
+  var d=m?String(Number(m[1])):"";
+  return STEEL_DIAMETERS.indexOf(d)>=0?d:"";
+}
+// value of a Diameter cell → "Ø12" / "Mesh" / "" (range "8-32" or unknown)
+function steelImpCat(v){
+  var s=steelImpText(v);
+  if(/(mesh|treillis|πλεγμ|ΠΛΕΓΜ)/i.test(s))return STEEL_MESH;
+  if(/\d\s*[-–\/]\s*\d/.test(s))return"";
+  var d=steelImpDiaOf(s.replace(/[^\dA-Za-zøØΦφ ]/g," ").trim());
+  return d?"Ø"+d:"";
+}
+function steelWbsImpGuess(h){
+  var raw=steelImpText(h),k=steelImpKey(raw);
+  if(!k)return"";
+  var d=steelImpDiaOf(raw);if(d)return"d:Ø"+d;
+  if(/(mesh|treillis|πλεγμ)/.test(k))return /(type|y n|yes)/.test(k)?"type":"d:"+STEEL_MESH;
+  if(/(diam|^ø$|^φ$|^dia$|bar size|^size$)/.test(k))return"dia";
+  if(/(^code|^wbs|^item|^ref|^n$|^no$|κωδ)/.test(k))return"code";
+  if(/(desc|designation|libelle|element|title|name|nom|περιγρ)/.test(k))return"description";
+  if(/(zone|area|ζωνη)/.test(k))return"zone";
+  if(/(level|niveau|floor|etage|σταθμ|οροφ)/.test(k))return"level";
+  if(/(type|kind|nature|category)/.test(k))return"type";
+  if(/(theo|budget|total|boq|qty|quantit|weight|poids|kg|tonn|βαρος|ποσοτ)/.test(k))return"theoKg";
+  return"";
+}
+function steelWbsImpPrefs(){try{var o=JSON.parse(localStorage.getItem("pp_steel_wbsimp")||"{}");return o&&typeof o==="object"?o:{};}catch(e){return{};}}
+function steelImpRowsFromText(text){
+  var rows=String(text||"").replace(/\r/g,"").split("\n").map(function(l){return l.split("\t");});
+  while(rows.length&&rows[rows.length-1].join("")==="")rows.pop();
+  return rows;
+}
+function steelImpGuessHdr(rows,guess){
+  var best=0,bs=0;
+  for(var i=0;i<Math.min(rows.length,20);i++){
+    var sc=(rows[i]||[]).filter(function(c){return typeof c==="string"&&guess(c);}).length;
+    if(sc>bs){bs=sc;best=i;}
+  }
+  return best;
+}
+function steelImpWbsKey(code,desc){return code?"c|"+steelImpKey(code):"d|"+steelImpKey(desc);}
+// rows (arrays, header row included) + map {col: field} + opts {hdr, unit, fill, update} → {add, upd, skipped, warn}
+function steelWbsImpBuild(rows,map,opts,existing,zones){
+  var mult=opts.unit==="t"?1000:1;
+  var cols={};Object.keys(map).forEach(function(c){var f=map[c];if(f)(cols[f]=cols[f]||[]).push(Number(c));});
+  function get(r,f){return(cols[f]||[]).map(function(c){return steelImpText(r[c]);}).filter(Boolean).join(f==="description"?" — ":" ");}
+  function num(r,f){return(cols[f]||[]).reduce(function(s,c){return s+steelImpNum(r[c]);},0)*mult;}
+  var zoneBy={};(zones||[]).forEach(function(z){zoneBy[steelImpKey(z)]=z;});
+  var groups={},order=[],skipped=[],warn=[],last=null,nRows=0;
+  for(var i=(opts.hdr||0)+1;i<rows.length;i++){
+    var r=rows[i]||[],rn=i+1;
+    if(!r.some(function(c){return steelImpText(c)!=="";}))continue;
+    var code=get(r,"code"),desc=get(r,"description");
+    if(/^(sub ?-?total|total|sous ?-?total|grand total|συνολο)\b/i.test(steelImpKey(code||desc))){skipped.push("row "+rn+": total line");continue;}
+    var split={},tot=cols.theoKg?num(r,"theoKg"):0,unk=0;
+    Object.keys(cols).forEach(function(f){if(f.indexOf("d:")===0){var v=num(r,f);if(v)split[f.slice(2)]=(split[f.slice(2)]||0)+v;}});
+    if(cols.dia&&cols.kg){
+      var w=num(r,"kg");
+      if(w){var cat=steelImpCat(r[cols.dia[0]]);
+        if(cat)split[cat]=(split[cat]||0)+w;
+        else unk+=w;}
+    }else if(cols.kg&&!cols.dia)tot+=num(r,"kg");
+    var hasQty=tot>0||unk>0||Object.keys(split).length>0;
+    if(!code&&!desc){
+      if(hasQty&&opts.fill&&last){var g0=groups[last];addTo(g0,r,split,tot,unk,rn);continue;}
+      if(hasQty)skipped.push("row "+rn+": no code nor description");
+      continue;
+    }
+    if(!hasQty){skipped.push("row "+rn+" ("+(code||desc)+"): no quantity");continue;}
+    var key=steelImpWbsKey(code,desc);
+    if(!groups[key]){groups[key]={code:code,description:desc,zone:"",level:"",type:"",split:{},tot:0,unk:0,rows:[]};order.push(key);}
+    addTo(groups[key],r,split,tot,unk,rn);
+    last=key;
+  }
+  function addTo(g,r,split,tot,unk,rn){
+    nRows++;g.rows.push(rn);
+    if(!g.description)g.description=get(r,"description");
+    ["zone","level","type"].forEach(function(f){if(!g[f])g[f]=get(r,f);});
+    Object.keys(split).forEach(function(c){g.split[c]=(g.split[c]||0)+split[c];});
+    g.tot+=tot;g.unk+=unk;
+  }
+  var byKey={};(existing||[]).forEach(function(w){var k=steelImpWbsKey(w.code,w.description);if(!byKey[k])byKey[k]=w;});
+  var add=[],upd=[];
+  order.forEach(function(key){
+    var g=groups[key],lbl=g.code||g.description;
+    var cats=Object.keys(g.split),meshOnly=cats.length===1&&cats[0]===STEEL_MESH;
+    var typeMesh=/^(y|yes|o|oui|1|x|mesh|treillis|welded mesh|tsm|πλεγμα)$/i.test(g.type)||/(mesh|treillis|πλεγμ)/i.test(g.type);
+    var patch;
+    // weights on a row whose diameter is not recognised ("8-32"…): kept only on a line without split
+    if(g.unk){if(cats.length)warn.push(lbl+": "+steelFmtT(g.unk)+" t on rows without a known diameter not counted (the line is split by diameter)");else g.tot+=g.unk;}
+    if(cats.length&&!meshOnly){
+      var sum=_stSum(g.split);
+      if(g.tot&&Math.abs(g.tot-sum)>Math.max(1,sum*0.01))warn.push(lbl+": total "+steelFmtT(g.tot)+" t ≠ Σ diameters "+steelFmtT(sum)+" t → the diameters are kept");
+      patch={mesh:false,bySplit:true,split:g.split,theoKg:sum};
+    }else if(meshOnly)patch={mesh:true,bySplit:false,split:{},theoKg:g.split[STEEL_MESH]};
+    else patch={mesh:typeMesh,bySplit:false,split:{},theoKg:g.tot};
+    patch.theoKg=Math.round(patch.theoKg*100)/100;
+    if(g.zone)patch.zone=zoneBy[steelImpKey(g.zone)]||g.zone;
+    if(g.level)patch.level=g.level;
+    var ex=opts.update?byKey[key]:null;
+    if(ex){
+      if(g.description&&g.code)patch.description=g.description;
+      var next=Object.assign({},ex,patch);
+      upd.push({before:ex,after:next});
+    }else add.push(newSteelWbs(Object.assign({code:g.code,description:g.description},patch)));
   });
-  return out;
+  return{add:add,upd:upd,skipped:skipped,warn:warn,nRows:nRows};
+}
+
+function SteelWbsImportModal({wbs,zones,onImport,onClose}){
+  const prefs0=useState(steelWbsImpPrefs)[0];
+  const [book,setBook]=useState(null);
+  const [sheet,setSheet]=useState("");
+  const [paste,setPaste]=useState("");
+  const [hdr,setHdr]=useState(0);
+  const [map,setMap]=useState({});
+  const [unit,setUnit]=useState(prefs0.unit||"kg");
+  const [fill,setFill]=useState(prefs0.fill!==false);
+  const [update,setUpdate]=useState(prefs0.update!==false);
+  const [err,setErr]=useState("");
+  var rows=book?(book.sheets[sheet]||[]):(paste.trim()?steelImpRowsFromText(paste):[]);
+  var nCols=rows.slice(0,80).reduce(function(m,r){return Math.max(m,(r||[]).length);},0);
+  function initMap(rs,h){
+    var head=rs[h]||[],m={},used={},mem=steelWbsImpPrefs().cols||{};
+    for(var c=0;c<head.length;c++){
+      var hk=steelImpKey(head[c]);
+      var f=hk&&mem[hk]!==undefined?mem[hk]:steelWbsImpGuess(head[c]);
+      if(f&&used[f]&&!/^d:|^description$/.test(f))f="";
+      if(f){m[c]=f;used[f]=1;}
+    }
+    setMap(m);
+  }
+  function useRows(rs){var h=steelImpGuessHdr(rs,steelWbsImpGuess);setHdr(h);initMap(rs,h);}
+  function onFile(e){
+    var f=e.target.files&&e.target.files[0];if(!f)return;setErr("");
+    if(!window.XLSX||!window.XLSX.read){setErr("The Excel library is not loaded: copy the cells and paste them below.");return;}
+    var rd=new FileReader();
+    rd.onload=function(){
+      try{
+        var wb=window.XLSX.read(new Uint8Array(rd.result),{type:"array"});
+        var sheets={};
+        wb.SheetNames.forEach(function(n){sheets[n]=window.XLSX.utils.sheet_to_json(wb.Sheets[n],{header:1,defval:"",raw:true});});
+        var pick=wb.SheetNames.find(function(n){return sheets[n].length>1;})||wb.SheetNames[0];
+        setBook({name:f.name,sheets:sheets,order:wb.SheetNames});setSheet(pick);useRows(sheets[pick]||[]);
+      }catch(x){setErr("Could not read the file: "+x.message);}
+    };
+    rd.readAsArrayBuffer(f);
+  }
+  var fields={};Object.keys(map).forEach(function(c){if(map[c])fields[map[c]]=1;});
+  var hasName=fields.code||fields.description;
+  var hasQty=fields.theoKg||(fields.kg)||Object.keys(fields).some(function(f){return f.indexOf("d:")===0;});
+  var res=rows.length>hdr+1&&hasName&&hasQty?steelWbsImpBuild(rows,map,{hdr:hdr,unit:unit,fill:fill,update:update},wbs,zones):null;
+  var n=res?res.add.length+res.upd.length:0;
+  function doImport(){
+    var head=rows[hdr]||[],mem=Object.assign({},steelWbsImpPrefs().cols||{});
+    for(var c=0;c<head.length;c++){var hk=steelImpKey(head[c]);if(hk)mem[hk]=map[c]||"";}
+    try{localStorage.setItem("pp_steel_wbsimp",JSON.stringify({cols:mem,unit:unit,fill:fill,update:update}));}catch(e){}
+    var updBy={};res.upd.forEach(function(u){updBy[u.before.id]=u.after;});
+    onImport(wbs.map(function(w){return updBy[w.id]||w;}).concat(res.add));
+  }
+  function tOf(list,f){return steelFmtT(list.reduce(function(s,w){return s+steelWbsKg(f?f(w):w);},0));}
+  function wLine(w,before){var by=steelWbsByCat(w);return <div key={w.id} style={{marginTop:2}}>
+    <b>{w.code||"—"}</b> {w.description} {w.zone?"· "+w.zone:""}{w.level?" · "+w.level:""} · <b>{steelFmtT(steelWbsKg(w))} t</b>
+    {before&&<span style={{color:"#888"}}> (was {steelFmtT(steelWbsKg(before))} t)</span>}
+    <span style={{color:"#888"}}> — {w.mesh?"Welded mesh":Object.keys(by).sort(function(a,b){return steelCatOrder(a)-steelCatOrder(b);}).map(function(c){return c+" "+steelFmtT(by[c]);}).join(" · ")}</span>
+  </div>;}
+  var sel={fontSize:11,padding:"2px 3px",maxWidth:150,width:"100%"};
+  return <div className="overlay"><div className="modal" style={{maxWidth:1100,width:"96vw"}}>
+    <div className="modal-hdr"><div className="modal-title">⤓ Import WBS lines from Excel — columns of your choice</div>
+      <button onClick={onClose} style={{background:"none",border:"none",fontSize:20,cursor:"pointer",color:"#bbb"}}>×</button></div>
+    <div className="modal-body">
+      <div style={{fontSize:12,color:"#555",marginBottom:8}}>Open the Excel / CSV file (or paste the cells, header row included), then say under each column what it holds. Theoretical quantities either as a <b>total</b>, or <b>one column per diameter</b> (Weight Ø12, Weight mesh…), or <b>one row per diameter</b> (Diameter + Weight of the row). Your choices are remembered for the next file with the same headers.</div>
+      <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"center",marginBottom:8}}>
+        <input type="file" accept=".xlsx,.xls,.xlsm,.csv" onChange={onFile}/>
+        {book&&book.order.length>1&&<label style={{fontSize:12}}>Sheet <select value={sheet} onChange={function(e){setSheet(e.target.value);useRows(book.sheets[e.target.value]||[]);}}>{book.order.map(function(nm){return <option key={nm}>{nm}</option>;})}</select></label>}
+        {book&&<button className="btn btn-sm" onClick={function(){setBook(null);setMap({});}}>✕ Close the file</button>}
+      </div>
+      {!book&&<textarea rows={4} value={paste} placeholder="…or paste the cells copied from Excel (header row included)" onChange={function(e){setPaste(e.target.value);var rs=steelImpRowsFromText(e.target.value);if(rs.length)useRows(rs);}} style={{width:"100%",fontFamily:"monospace",fontSize:11,marginBottom:8}}/>}
+      {err&&<div style={{color:"#b3302a",fontSize:12,marginBottom:6}}>{err}</div>}
+      {rows.length>0&&<>
+        <div style={{display:"flex",gap:14,flexWrap:"wrap",alignItems:"center",fontSize:12,marginBottom:8,padding:"8px 10px",background:"#f7f5ef",borderRadius:8}}>
+          <label>Header row <input type="number" min={1} max={rows.length} value={hdr+1} onChange={function(e){var h=Math.max(0,Math.min(rows.length-1,(Number(e.target.value)||1)-1));setHdr(h);initMap(rows,h);}} style={{width:56}}/></label>
+          <label>Quantities in <select value={unit} onChange={function(e){setUnit(e.target.value);}}><option value="kg">kg</option><option value="t">tonnes</option></select></label>
+          <label title="One row per diameter: the rows under a WBS, with no code nor description, belong to it"><input type="checkbox" checked={fill} onChange={function(){setFill(!fill);}}/> Row with no code / description = WBS above</label>
+          <label title="Same code (else same description) as a WBS already in the list: its quantities are replaced, its progress and RTS are kept"><input type="checkbox" checked={update} onChange={function(){setUpdate(!update);}}/> Update the lines already in the list</label>
+        </div>
+        <div style={{overflow:"auto",maxHeight:300,border:"1px solid #e8e6df",borderRadius:8}}>
+          <table className="tbl" style={{fontSize:11}}>
+            <thead><tr>{Array.from({length:nCols}).map(function(_,c){var f=map[c]||"";return <th key={c} style={{minWidth:110,verticalAlign:"top",background:f?"#e8f0fe":undefined}}>
+              <select value={f} onChange={function(e){var m=Object.assign({},map);if(e.target.value)m[c]=e.target.value;else delete m[c];setMap(m);}} style={Object.assign({},sel,{fontWeight:f?700:400})}>
+                {STEEL_WBSIMP_FIELDS.map(function(o){return <option key={o.k} value={o.k}>{o.l}</option>;})}
+              </select></th>;})}</tr></thead>
+            <tbody>{rows.slice(hdr,hdr+9).map(function(r,i){return <tr key={i} style={i===0?{fontWeight:700,background:"#fafaf8"}:{}}>
+              {Array.from({length:nCols}).map(function(_,c){return <td key={c} style={{whiteSpace:"nowrap",maxWidth:200,overflow:"hidden",textOverflow:"ellipsis",color:map[c]?"var(--ink)":"#aaa"}}>{steelImpText((r||[])[c])}</td>;})}
+            </tr>;})}</tbody>
+          </table>
+        </div>
+        <div style={{fontSize:11,color:"var(--ink-3)",marginTop:4}}>Row {hdr+1} = headers (in bold), then the first rows. Unmapped columns are greyed out and ignored.</div>
+        {(!hasName||!hasQty)&&<div style={{fontSize:12,color:"#ef6c00",marginTop:6}}>Map at least {!hasName?"a Code or Description column":""}{!hasName&&!hasQty?" and ":""}{!hasQty?"a quantity column (Theoretical total, Weight Ø…, or Diameter + Weight of the row)":""}.</div>}
+        {res&&<div style={{fontSize:12,marginTop:8}}>
+          <b>{res.add.length}</b> new line{res.add.length===1?"":"s"} · {tOf(res.add)} t
+          {res.upd.length>0&&<> · <b>{res.upd.length}</b> updated · {tOf(res.upd,function(u){return u.before;})} t → {tOf(res.upd,function(u){return u.after;})} t</>}
+          <span style={{color:"#888"}}> · from {res.nRows} row{res.nRows===1?"":"s"}</span>
+          <div style={{maxHeight:200,overflow:"auto",marginTop:4}}>
+            {res.upd.slice(0,150).map(function(u){return wLine(u.after,u.before);})}
+            {res.add.slice(0,300).map(function(w){return wLine(w);})}
+          </div>
+          {res.skipped.length>0&&<div style={{color:"#ef6c00",marginTop:4}}>Skipped ({res.skipped.length}): {res.skipped.slice(0,30).join("; ")}{res.skipped.length>30?"…":""}</div>}
+          {res.warn.length>0&&<div style={{color:"#8a5a00",marginTop:4}}>⚠ {res.warn.slice(0,20).join("; ")}{res.warn.length>20?"…":""}</div>}
+        </div>}
+      </>}
+    </div>
+    <div className="modal-footer">
+      <button className="btn" onClick={onClose}>Cancel</button>
+      <button className="btn btn-pri" disabled={!res||!n} onClick={doImport}>Import {n?n+" line"+(n===1?"":"s"):""}</button>
+    </div>
+  </div></div>;
 }
 
 // ---------------------------------------------------------------- shared bits
@@ -958,7 +1185,7 @@ function SteelImportModal({dockets,onImport,onClose}){
 // ---------------------------------------------------------------- WBS
 function SteelWbs({wbs,saveWbs,zones,edit,latest}){
   const [editing,setEditing]=useState(null);
-  const [paste,setPaste]=useState(null);
+  const [imp,setImp]=useState(false);
   var total=wbs.reduce(function(s,w){return s+steelWbsKg(w);},0);
   var earned=latest?wbs.reduce(function(s,w){return s+steelWbsKg(w)*steelPct(latest,w.id)/100;},0):0;
   function upsert(w){
@@ -970,15 +1197,14 @@ function SteelWbs({wbs,saveWbs,zones,edit,latest}){
     if(!confirm("Delete WBS line "+(w.code||w.description)+"? Its progress disappears from every financial point."))return;
     saveWbs(wbs.filter(function(x){return x.id!==w.id;}));setEditing(null);
   }
-  var parsed=paste!==null&&paste.trim()?steelParseWbsPaste(paste):[];
   return <div>
     <div className="filter-bar">
       <span style={{fontSize:12,color:"#555"}}>{wbs.length} line{wbs.length===1?"":"s"} · budget <b>{steelFmtT(total)} t</b>{latest?" · earned at "+fmtDate(latest.date)+": "+steelFmtT(earned)+" t · budget remain "+steelFmtT(total-earned)+" t":""}</span>
       <div style={{flex:1}}/>
-      {edit&&<button className="btn btn-sm" onClick={function(){setPaste("");}}>Paste from Excel</button>}
+      {edit&&<button className="btn btn-sm" title="Excel / CSV file or pasted cells, any layout: you say what each column holds" onClick={function(){setImp(true);}}>⤓ Import Excel</button>}
       {edit&&<button className="btn btn-pri btn-sm" onClick={function(){setEditing(newSteelWbs());}}>+ WBS line</button>}
     </div>
-    {!wbs.length?<div className="empty"><div className="empty-ico">🧱</div><div className="empty-txt">No steel WBS line yet. Paste them from the BOQ or the BBS summary.</div></div>:
+    {!wbs.length?<div className="empty"><div className="empty-ico">🧱</div><div className="empty-txt">No steel WBS line yet. Import them from the BOQ or the BBS summary (⤓ Import Excel).</div></div>:
     <div style={{overflowX:"auto"}}><table className="tbl">
       <thead><tr><th>Code</th><th>Description</th><th>Zone</th><th>Level</th><th>Type</th><th style={{textAlign:"right"}}>Budget t</th><th style={{textAlign:"right"}}>Progress</th><th style={{textAlign:"right"}}>Earned t</th><th style={{textAlign:"right"}}>Budget remain t</th><th style={{textAlign:"right"}} title="RTS real typed at the latest financial point">Real remain t</th><th style={{textAlign:"right"}}>Var on the remain t</th><th>Explanation</th></tr></thead>
       <tbody>{wbs.map(function(w){
@@ -998,19 +1224,7 @@ function SteelWbs({wbs,saveWbs,zones,edit,latest}){
       })}</tbody>
     </table></div>}
     {editing&&<SteelWbsEditor line={editing} zones={zones} edit={edit} onSave={upsert} onDelete={wbs.some(function(x){return x.id===editing.id;})&&edit?remove:null} onClose={function(){setEditing(null);}}/>}
-    {paste!==null&&<div className="overlay"><div className="modal" style={{maxWidth:640}}>
-      <div className="modal-hdr"><div className="modal-title">📋 Paste WBS lines from Excel</div>
-        <button onClick={function(){setPaste(null);}} style={{background:"none",border:"none",fontSize:20,cursor:"pointer",color:"#bbb"}}>×</button></div>
-      <div className="modal-body">
-        <div style={{fontSize:12,color:"#555",marginBottom:8}}>Copy six columns from Excel, in this order: <b>code · description · zone · level · theoretical kg · mesh (Y/N)</b>. A header row is ignored. Lines are added after the existing ones.</div>
-        <textarea rows={10} value={paste} onChange={function(e){setPaste(e.target.value);}} style={{width:"100%",fontFamily:"monospace",fontSize:11}}/>
-        {parsed.length>0&&<div style={{fontSize:12,marginTop:6}}><b>{parsed.length}</b> line{parsed.length===1?"":"s"} · {steelFmtT(parsed.reduce(function(s,w){return s+steelWbsKg(w);},0))} t{parsed.some(function(w){return w.mesh;})?" · "+parsed.filter(function(w){return w.mesh;}).length+" mesh":""}</div>}
-      </div>
-      <div className="modal-footer">
-        <button className="btn" onClick={function(){setPaste(null);}}>Cancel</button>
-        <button className="btn btn-pri" disabled={!parsed.length} onClick={function(){saveWbs(wbs.concat(parsed));setPaste(null);}}>Add {parsed.length||""} line{parsed.length===1?"":"s"}</button>
-      </div>
-    </div></div>}
+    {imp&&<SteelWbsImportModal wbs={wbs} zones={zones} onImport={function(next){saveWbs(next);setImp(false);}} onClose={function(){setImp(false);}}/>}
   </div>;
 }
 
