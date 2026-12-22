@@ -14,57 +14,137 @@ function newRoom(overrides){return Object.assign({id:uuid(),name:"",zone:""},ove
 // KPI can still be filled without moving its end date (which would rewrite the plan and hide the
 // delay). The planned curve stays on the KPI's own dates: 0 before, the full target after the end.
 var KPI_MAX_WEEKS=600;           // a mistyped year must not build 100 000 weeks
+// The plan of a KPI, week by week. planShape: "even" (default), "s" (ramp up / down) or "sched"
+// (planWeights {monday: n}, copied from the linked schedule activities). planByWeek {monday: qty}:
+// weeks typed by hand, 0 = week off; what is left of the target goes to the other weeks. In a KPI
+// split by zone only the weeks off count (each zone keeps its own quantity and period).
+var KPI_SHAPES=[["even","Even","The same quantity every week"],["s","Ramp up / down","Slow start and slow end: the first and the last quarter ramp up and down"],
+  ["sched","From the schedule","Dates and distribution of the linked activities of the zone schedule"]];
+function kpiIsOff(kpi,m){var v=(kpi.planByWeek||{})[m];return v!==undefined&&v!==null&&v!==""&&Number(v)===0;}
+function kpiPlanCurve(target,start,end,kpi,zoned){
+  if(!isValidDate(start)||!isValidDate(end)||end<start)return function(){return 0;};
+  var m0=kpiMonday(start),n=kpiWeekGap(m0,kpiMonday(end))+1;
+  if(n>KPI_MAX_WEEKS)return function(){return 0;};
+  var pbw=kpi.planByWeek||{},pw=kpi.planWeights||{},shape=kpi.planShape||"even",pin=[],wt=[],pinned=0,sw=0,free=0,i,m;
+  for(i=0,m=m0;i<n;i++,m=addCalDays(m,7)){
+    var off=kpiIsOff(kpi,m),p=off?0:!zoned&&pbw[m]!==undefined&&pbw[m]!==null&&pbw[m]!==""?Number(pbw[m])||0:null;
+    pin.push(p);if(p!==null){pinned+=p;wt.push(0);continue;}
+    var t=(i+0.5)/n,w=shape==="s"?Math.min(1,t*4,(1-t)*4):shape==="sched"?Number(pw[m])||0:1;
+    wt.push(w);sw+=w;free++;
+  }
+  if(!(sw>0)){wt=wt.map(function(w,k){return pin[k]===null?1:0;});sw=free;}
+  var rest=Math.max(0,target-pinned),cum=[],c=0;
+  for(i=0;i<n;i++){c+=pin[i]!==null?pin[i]:rest*wt[i]/sw;cum.push(c);}
+  return function(monday){
+    if(monday<m0)return 0;
+    return cum[Math.min(n-1,kpiWeekGap(m0,monday))];
+  };
+}
+function kpiPlanner(kpi){
+  var ps=kpiParts(kpi);
+  if(!ps.length)return kpiPlanCurve(Number(kpi.totalTarget)||0,kpi.startDate,kpi.endDate,kpi,false);
+  var fs=ps.map(function(p){return kpiPartPlanner(kpi,p);});
+  return function(m){return fs.reduce(function(s,f){return s+f(m);},0);};
+}
+// Original plan (kpi.baseline {start, end, target, cum: {monday: qty}, at, by}): a frozen copy, kept
+// the first time the plan changes once quantities were entered, so a new plan never hides a delay.
+function kpiMakeBase(kpi){
+  if(!isValidDate(kpi.startDate)||!isValidDate(kpi.endDate)||kpi.endDate<kpi.startDate)return null;
+  var ps=kpiParts(kpi),s=kpi.startDate,e=kpi.endDate;
+  ps.forEach(function(p){if(isValidDate(p.start)&&p.start<s)s=p.start;if(isValidDate(p.end)&&p.end>e)e=p.end;});
+  var f=kpiPlanner(kpi),cum={},m=kpiMonday(s),last=kpiMonday(e);
+  if(kpiWeekGap(m,last)>=KPI_MAX_WEEKS)return null;
+  for(;m<=last;m=addCalDays(m,7))cum[m]=Math.round(f(m)*1000)/1000;
+  return{start:kpi.startDate,end:kpi.endDate,target:Number(kpi.totalTarget)||0,cum:cum,at:today(),by:window._currentUser?window._currentUser.name:""};
+}
+function kpiKeepBase(prev,next){
+  if(!prev||prev.baseline||next.baseline)return next;
+  var wa=prev.weeklyActuals||{};
+  if(!(Number(prev.totalTarget)>0)||!Object.keys(wa).some(function(m){return Number(wa[m])>0;}))return next;
+  var b=kpiMakeBase(prev),a=kpiMakeBase(next);
+  if(!b||(a&&a.end===b.end&&a.start===b.start&&JSON.stringify(a.cum)===JSON.stringify(b.cum)))return next;
+  return Object.assign({},next,{baseline:b});
+}
 function kpiWeeks(kpi){
   if(!isValidDate(kpi.startDate)||!isValidDate(kpi.endDate)||kpi.endDate<kpi.startDate)return[];
   var m0=kpiMonday(kpi.startDate),mEnd=kpiMonday(kpi.endDate);
-  var n=kpiWeekGap(m0,mEnd)+1;
-  if(n>KPI_MAX_WEEKS)return[];
-  var wa=kpi.weeklyActuals||{},target=Number(kpi.totalTarget)||0,todayStr=today(),cur=kpiMonday(todayStr);
+  if(kpiWeekGap(m0,mEnd)+1>KPI_MAX_WEEKS)return[];
+  var wa=kpi.weeklyActuals||{},target=Number(kpi.totalTarget)||0,todayStr=today(),cur=kpiMonday(todayStr),bc=(kpi.baseline||{}).cum||null;
   var typed=Object.keys(wa).filter(isValidDate).sort(),done=0,first=m0,last=mEnd;
   typed.forEach(function(m){done+=Number(wa[m])||0;if(m<first)first=m;if(m>last)last=m;});
+  if(bc)Object.keys(bc).forEach(function(m){if(m<first)first=m;if(m>last)last=m;});
   if(cur>last&&done<target-1e-6)last=cur;
   if(kpiWeekGap(first,last)+1>KPI_MAX_WEEKS){first=m0;last=addCalDays(m0,7*(KPI_MAX_WEEKS-1));}
   // Split by zone: the planned total is the sum of each zone's own theoretical curve
   // (its own start / end, else the KPI's) — the same figure as the charts per zone.
-  var planners=kpiParts(kpi).map(function(p){return kpiPartPlanner(kpi,p);});
-  var dec=target<100?10:1,out=[],cumActual=0;          // small targets keep one decimal
+  var plan=kpiPlanner(kpi);
+  var dec=target<100?10:1,out=[],cumActual=0,prevPl=0,base=0;          // small targets keep one decimal
   for(var m=first,i=0;m<=last;m=addCalDays(m,7),i++){
-    var sunday=addCalDays(m,6);
-    var pl=planners.length?planners.reduce(function(s,f){return s+f(m);},0)
-      :target*Math.max(0,Math.min(n,kpiWeekGap(m0,m)+1))/n;
-    var actualThis=Number(wa[m])||0;
+    var sunday=addCalDays(m,6),pl=plan(m);
+    var actualThis=Number(wa[m])||0,isTyped=wa[m]!==undefined,off=kpiIsOff(kpi,m),isPast=sunday<todayStr;
+    // not entered = a past working week without a figure, while the target is not reached
+    var missing=isPast&&!isTyped&&!off&&m>=m0&&done<target-1e-6;
     cumActual=Math.round((cumActual+actualThis)*1e6)/1e6;
-    out.push({monday:m,sunday:sunday,weekIndex:i,plannedCum:Math.round(pl*dec)/dec,actualThis:actualThis,actualCum:cumActual,
-      typed:wa[m]!==undefined,inPlan:m>=m0&&m<=mEnd,afterEnd:m>mEnd,isPast:sunday<todayStr,isCurrent:m<=todayStr&&todayStr<=sunday});
+    if(bc&&bc[m]!==undefined)base=bc[m];
+    out.push({monday:m,sunday:sunday,weekIndex:i,plannedCum:Math.round(pl*dec)/dec,planCum:pl,plannedThis:pl-prevPl,actualThis:actualThis,actualCum:cumActual,baseCum:bc?base:null,
+      typed:isTyped,missing:missing,off:off,pinned:(kpi.planByWeek||{})[m]!==undefined,inPlan:m>=m0&&m<=mEnd,afterEnd:m>mEnd,isPast:isPast,isCurrent:m<=todayStr&&todayStr<=sunday});
+    prevPl=pl;
   }
   return out;
 }
-// Status and pace of a KPI, the ONE source for the card, the tiles and the curve.
-// Everything is measured at the end of the last COMPLETED week (ref): the week in progress is
-// neither "behind" nor a zero in the pace. avg = since the first production; last3 = the last
-// three completed weeks. A finish is the Monday of the week in which the target is reached.
+// Status, pace and forecast of a KPI, the ONE source for the card, the tiles, the curve and the lists.
+// Measured at the end of the last COMPLETED week (ref) — or the one before while only the last week
+// is still to be entered, so nobody is "behind" on a Monday morning.
+// rate = the current pace: average of the last 4 weeks ENTERED since the first production (weeks off
+// and weeks not entered left out); avg = the same since the first production. finish = the week in
+// which the target is reached at that pace, weeks off skipped: {monday, delay (weeks after the planned
+// end), late, pts: [{monday, cum}]}; never in the past.
 function kpiPace(kpi,weeks){
-  var target=Number(kpi.totalTarget)||0,ref=null,now=null,firstProd=null;
+  var target=Number(kpi.totalTarget)||0,ref=null,now=null,firstProd=null,past=weeks.filter(function(w){return w.isPast;});
   weeks.forEach(function(w){
-    if(w.isPast)ref=w;
     if(w.isPast||w.isCurrent)now=w;
     if(!firstProd&&w.actualThis>0)firstProd=w;
   });
-  var left=ref?Math.max(0,target-ref.actualCum):target;
-  function finish(rate){
-    if(!ref||!(rate>0))return null;
-    var k=Math.ceil(left/rate-1e-9);if(k>5200)return null;
-    var m=addCalDays(ref.monday,7*k);
-    return{index:ref.weekIndex+k,monday:m,late:m>kpi.endDate};
+  if(past.length){
+    ref=past[past.length-1];
+    var pv=past[past.length-2];
+    if(ref.missing&&pv&&(pv.typed||pv.off))ref=pv;
   }
-  var avg=ref&&firstProd&&firstProd.weekIndex<=ref.weekIndex?ref.actualCum/(ref.weekIndex-firstProd.weekIndex+1):0;
-  var l3=weeks.filter(function(w){return w.isPast;}).slice(-3);
-  var last3=l3.length===3?l3.reduce(function(s,w){return s+w.actualThis;},0)/3:0;
-  var weeksLeft=weeks.filter(function(w){return w.inPlan&&!w.isPast;}).length;
-  var remaining=now?Math.max(0,target-now.actualCum):target;
-  return{ref:ref,now:now,target:target,remaining:remaining,avg:avg,last3:last3,avgFinish:finish(avg),last3Finish:finish(last3),
+  var used=ref&&firstProd?past.filter(function(w){return w.weekIndex>=firstProd.weekIndex&&w.weekIndex<=ref.weekIndex&&w.typed&&!(w.off&&!w.actualThis);}):[];
+  function mean(l){return l.length?l.reduce(function(s,w){return s+w.actualThis;},0)/l.length:0;}
+  var recent=used.slice(-4),rate=mean(recent),left=ref?Math.max(0,target-ref.actualCum):target;
+  var remaining=now?Math.max(0,target-now.actualCum):target,finish=null;
+  if(ref&&rate>0&&remaining>0&&isValidDate(kpi.endDate)){
+    var cur=kpiMonday(today()),m=ref.monday,cum=ref.actualCum,pts=[{monday:m,cum:cum}];
+    for(var i=0;i<2000&&(cum<target-1e-6||m<cur);i++){
+      m=addCalDays(m,7);if(!kpiIsOff(kpi,m))cum=Math.min(target,cum+rate);
+      if(now&&m===now.monday)cum=Math.max(cum,now.actualCum);
+      pts.push({monday:m,cum:cum});
+    }
+    if(cum>=target-1e-6){var d=kpiWeekGap(kpiMonday(kpi.endDate),m);finish={monday:m,delay:d,late:d>0,pts:pts};}
+  }
+  var weeksLeft=weeks.filter(function(w){return w.inPlan&&!w.off&&(ref?w.weekIndex>ref.weekIndex:true)&&(!w.isPast||(ref&&w.weekIndex===ref.weekIndex+1));}).length;
+  return{ref:ref,now:now,target:target,remaining:remaining,rate:rate,nRate:recent.length,avg:mean(used),nAll:used.length,finish:finish,
     weeksLeft:weeksLeft,needed:remaining<=0?0:weeksLeft>0?left/weeksLeft:null,
     behind:!!ref&&remaining>0&&ref.actualCum<ref.plannedCum-1e-6};
+}
+// The same weeks for one zone or a selection of zones: {kpi, weeks} to give to kpiPace and the curve.
+// Weeks typed as a total before the split belong to no zone: they are not in it.
+function kpiGroupWeeks(kpi,weeks,parts){
+  var bp=kpi.weeklyByPart||{},fs=parts.map(function(p){return kpiPartPlanner(kpi,p);}),tgt=kpiPartsTotal(parts),s="",e="";
+  parts.forEach(function(p){var a=p.start||kpi.startDate,b=p.end||kpi.endDate;if(!s||a<s)s=a;if(!e||b>e)e=b;});
+  var k={id:kpi.id+parts.map(function(p){return p.id;}).join(""),totalTarget:tgt,startDate:s,endDate:e,unit:kpi.unit,planByWeek:kpi.planByWeek};
+  var tot=0;Object.keys(bp).forEach(function(m){parts.forEach(function(p){tot+=Number((bp[m]||{})[p.id])||0;});});
+  var m0=s?kpiMonday(s):"",mE=e?kpiMonday(e):"",cum=0,prev=0,dec=tgt<100?10:1;
+  return{kpi:k,weeks:weeks.map(function(w){
+    var wk=bp[w.monday],typed=!!wk&&Object.keys(wk).length>0,v=0;
+    if(typed)parts.forEach(function(p){v+=Number(wk[p.id])||0;});
+    var pl=fs.reduce(function(a,f){return a+f(w.monday);},0),inPlan=w.monday>=m0&&w.monday<=mE;
+    var missing=w.missing&&w.monday>=m0&&tot<tgt-1e-6;
+    cum=Math.round((cum+v)*1e6)/1e6;
+    var o=Object.assign({},w,{plannedCum:Math.round(pl*dec)/dec,planCum:pl,plannedThis:pl-prev,actualThis:v,actualCum:cum,baseCum:null,typed:typed,missing:missing,inPlan:inPlan,afterEnd:w.monday>mE});
+    prev=pl;return o;
+  })};
 }
 
 // A KPI may be split into zones / areas, each with its own theoretical quantity
@@ -136,17 +216,8 @@ function kpiMonday(iso){
 }
 function kpiWeekGap(m0,m1){return Math.round((parseISODate(m1).getTime()-parseISODate(m0).getTime())/(7*864e5));}
 // Theoretical cumulative quantity of one zone at the end of the week starting `monday`:
-// its target spread evenly over the weeks of its own period (p.start / p.end, else the KPI's).
-function kpiPartPlanner(kpi,p){
-  var s=p.start||kpi.startDate,e=p.end||kpi.endDate,t=Number(p.target)||0;
-  if(!s||!e||e<s||!isValidDate(s)||!isValidDate(e))return function(){return 0;};
-  var m0=kpiMonday(s),n=kpiWeekGap(m0,kpiMonday(e))+1;
-  return function(monday){
-    if(monday<m0)return 0;
-    var k=kpiWeekGap(m0,monday)+1;
-    return t*Math.min(k,n)/n;
-  };
-}
+// its target spread over the weeks of its own period (p.start / p.end, else the KPI's), like the KPI's plan.
+function kpiPartPlanner(kpi,p){return kpiPlanCurve(Number(p.target)||0,p.start||kpi.startDate,p.end||kpi.endDate,kpi,true);}
 var KPI_ZONE_COLORS=["#0f5299","#b3302a","#1e6b3a","#8a5a00","#6a3d9a","#00838f","#c2185b","#5d6b2f","#d2691e","#455a64","#7b1fa2","#2e7d32","#ad1457","#1565c0","#795548","#00695c"];
 function kpiZoneColor(i){return KPI_ZONE_COLORS[i%KPI_ZONE_COLORS.length];}
 // Curve display choices, per KPI (localStorage pp_kpi_view {kpiId: {...}}).
@@ -204,20 +275,16 @@ function KpiZoneCurves({kpi,weeks}){
   var curIdx=weeks.findIndex(function(w){return w.isCurrent;});
   // last week with real data (completed, or typed: the week in progress only once typed)
   var lastReal=-1;weeks.forEach(function(w,i){if(w.isPast||wa[w.monday]!==undefined)lastReal=i;});
-  // status measured at the end of the last completed week (see kpiPace)
-  var refIdx=-1;weeks.forEach(function(w,i){if(w.isPast)refIdx=i;});
+  // status measured at the reference week of kpiPace
+  var pace0=kpiPace(kpi,weeks),refIdx=pace0.ref?pace0.ref.weekIndex:-1;
   var refLbl=refIdx>=0?"at "+fmtDate(weeks[refIdx].sunday):"";
   // per-zone series
   var zones=parts.map(function(p,i){
-    var f=kpiPartPlanner(kpi,p),cum=0,theo=[],real=[];
-    weeks.forEach(function(w,j){
-      theo.push(f(w.monday));
-      cum+=Number((bp[w.monday]||{})[p.id])||0;
-      real.push(j<=lastReal?cum:null);
-    });
-    var t=refIdx>=0?theo[refIdx]:0,r=refIdx>=0&&real[refIdx]!=null?real[refIdx]:0;
-    var done=lastReal>=0?real[lastReal]:0;
-    return{p:p,color:kpiZoneColor(i),theo:theo,real:real,theoNow:t,realNow:r,gap:r-t,behind:r<t-1e-9,
+    var g=kpiGroupWeeks(kpi,weeks,[p]),pc=kpiPace(g.kpi,g.weeks),last=-1;
+    g.weeks.forEach(function(w,j){if(w.typed)last=j;});
+    var r=pc.ref,done=pc.now?pc.now.actualCum:0;
+    return{p:p,color:kpiZoneColor(i),pace:pc,theo:g.weeks.map(function(w){return w.planCum;}),real:g.weeks.map(function(w,j){return j<=last?w.actualCum:null;}),
+      theoNow:r?r.planCum:0,realNow:r?r.actualCum:0,gap:r?r.actualCum-r.planCum:0,behind:pc.behind,
       pct:(Number(p.target)||0)>0?Math.round(done/Number(p.target)*100):null};
   });
   // unallocated (weeks typed as a total before the split)
@@ -236,22 +303,17 @@ function KpiZoneCurves({kpi,weeks}){
   function only(id){setPref({sel:[id]});}
   function weekly(arr){return arr.map(function(v,i){if(v==null)return null;var pv=i>0?arr[i-1]:0;return v-(pv==null?0:pv);});}
   function view(arr){return perWeek?weekly(arr):arr;}
-  function sum(list,key){return weeks.map(function(w,i){var any=false,s=0;list.forEach(function(z){var v=z[key][i];if(v!=null){any=true;s+=v;}});return any?s:null;});}
-  var totTheo=sum(shown,"theo");
-  var totRealZones=sum(shown,"real");
   var inclUnal=allSel&&!pref.behind&&hasUnal;
-  var totReal=totRealZones.map(function(v,i){return v==null?null:v+(inclUnal?(unal[i]||0):0);});
-  var totTarget=shown.reduce(function(s,z){return s+(Number(z.p.target)||0);},0);
-  var tNow=refIdx>=0?totTheo[refIdx]||0:0,rNow=refIdx>=0&&totReal[refIdx]!=null?totReal[refIdx]:0;
-  var series=[];
-  if(pref.overlay){
-    shown.forEach(function(z){
-      if(showTheo)series.push({vals:view(z.theo),color:z.color,dash:"4,3",w:1,op:0.55,label:z.p.name+" · theoretical"});
-      if(showReal)series.push({vals:view(z.real),color:z.color,w:1.4,op:0.8,label:z.p.name+" · real"});
-    });
-  }
-  if(showTheo)series.push({vals:view(totTheo),color:"#c9a84c",dash:"6,4",w:2.2,label:"Theoretical total",end:true});
-  if(showReal)series.push({vals:view(totReal),color:"#0f2a4a",w:2.8,dots:true,label:"Real total",end:true});
+  // everything selected = the KPI itself (unallocated weeks included, original plan); else the zones shown
+  var whole=allSel&&!pref.behind,grp=whole?{kpi:kpi,weeks:weeks}:kpiGroupWeeks(kpi,weeks,shown.map(function(z){return z.p;}));
+  var pace=whole?pace0:kpiPace(grp.kpi,grp.weeks);
+  var totTarget=whole?Number(kpi.totalTarget)||0:kpiPartsTotal(shown.map(function(z){return z.p;}));
+  var tNow=refIdx>=0?grp.weeks[refIdx].planCum:0,rNow=refIdx>=0?grp.weeks[refIdx].actualCum:0;
+  var extra=[];
+  if(pref.overlay)shown.forEach(function(z){
+    if(showTheo)extra.push({vals:z.theo,color:z.color,dash:"4,3",label:z.p.name+" · theoretical"});
+    if(showReal)extra.push({vals:z.real,color:z.color,label:z.p.name+" · real"});
+  });
   var zoneMax=0;
   if(pref.same)zones.forEach(function(z){[view(z.theo),view(z.real)].forEach(function(a){a.forEach(function(v){if(v!=null&&v>zoneMax)zoneMax=v;});});});
   function chip(on,label,onClick,title,color){
@@ -265,6 +327,7 @@ function KpiZoneCurves({kpi,weeks}){
       {chip(showTheo,"Theoretical",function(){if(showTheo&&!showReal)return;setPref({theo:!showTheo});})}
       {chip(showReal,"Real",function(){if(showReal&&!showTheo)return;setPref({real:!showReal});})}
       <span style={{width:8}}/>
+      <span style={{fontSize:10,fontWeight:800,color:"#aaa",textTransform:"uppercase"}}>Zone charts</span>
       {chip(!perWeek,"Cumulative",function(){setPref({mode:"cum"});})}
       {chip(perWeek,"Per week",function(){setPref({mode:"week"});})}
       <span style={{width:8}}/>
@@ -284,19 +347,17 @@ function KpiZoneCurves({kpi,weeks}){
       {inclUnal&&<span style={{fontSize:11,color:"var(--ink-3)"}} title="Weeks typed as a total before the split by zone">incl. {kpiFmt(uc)} unallocated</span>}
       {!allSel&&hasUnal&&<span style={{fontSize:11,color:"var(--amber)"}} title="Weeks typed as a total before the split by zone cannot be counted in a selection of zones">{kpiFmt(uc)} unallocated not counted</span>}
     </div>
-    <KpiLineChart weeks={weeks} series={series} unit={u} curIdx={curIdx}/>
-    <div style={{display:"flex",gap:14,flexWrap:"wrap",fontSize:10,color:"var(--ink-3)",margin:"4px 0 12px"}}>
-      {showTheo&&<span><i style={{display:"inline-block",width:18,borderTop:"2px dashed #c9a84c",verticalAlign:"middle",marginRight:4}}/>Theoretical (Σ zones, each over its own period)</span>}
-      {showReal&&<span><i style={{display:"inline-block",width:18,borderTop:"3px solid #0f2a4a",verticalAlign:"middle",marginRight:4}}/>Real</span>}
-      {pref.overlay&&<span>thin coloured lines = zones (dashed theoretical, solid real)</span>}
-      <span style={{color:"#b3302a"}}>┆ this week</span>
-    </div>
+    {shown.length>0&&<KpiCurve key={weeks.length?"on":"off"} kpi={grp.kpi} weeks={grp.weeks} pace={pace} base={whole?kpi.baseline:null} unit={u} showTheo={showTheo} showReal={showReal} extra={extra}/>}
+    {shown.length>0&&<KpiCurvePrint weeks={grp.weeks} pace={pace} base={whole?kpi.baseline:null} unit={u}/>}
     {shown.length===0
       ?<div style={{fontSize:12,color:"var(--ink-3)",padding:10}}>No zone matches the filters.</div>
       :<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(260px,1fr))",gap:10}}>
         {shown.map(function(z){
           var ser=[];
           if(showTheo)ser.push({vals:view(z.theo),color:z.color,dash:"5,4",w:2,op:0.7,label:"Theoretical",end:!perWeek});
+          // forecast of this zone at its own pace, as far as the chart goes
+          var fin=z.pace.finish;
+          if(showReal&&!perWeek&&fin){var pj={};fin.pts.forEach(function(q){pj[q.monday]=q.cum;});ser.push({vals:weeks.map(function(w){return pj[w.monday]===undefined?null:pj[w.monday];}),color:z.color,dash:"2,3",w:1.4,op:0.8,label:"Forecast"});}
           if(showReal)ser.push({vals:view(z.real),color:z.color,w:2.6,dots:true,label:"Real",end:true});
           var span=(z.p.start||z.p.end)?fmtDate(z.p.start||kpi.startDate)+" → "+fmtDate(z.p.end||kpi.endDate):"";
           return <div key={z.p.id} style={{border:"1px solid #e8e6df",borderRadius:8,padding:"6px 8px",background:"#fff",boxShadow:"inset 3px 0 0 "+z.color}}>
@@ -309,6 +370,7 @@ function KpiZoneCurves({kpi,weeks}){
             <KpiLineChart weeks={weeks} series={ser} compact={true} height={150} unit={u} curIdx={curIdx} maxVal={pref.same?zoneMax:0}/>
             {refIdx>=0&&<div style={{fontSize:10,color:"var(--ink-3)",marginTop:3}}>
               {refLbl}: theo. {kpiFmt(z.theoNow)} · real {kpiFmt(z.realNow)} · <b style={{color:z.gap<0?"var(--red)":"var(--green)"}}>{(z.gap>0?"+":"")+kpiFmt(z.gap)}</b>
+              {fin?<span> · finish <b>{fmtDate(fin.monday)}</b> <b style={{color:kpiDelayCol(fin.delay)}}>{kpiDelayTxt(fin.delay)}</b></span>:z.pace.remaining>0&&z.pace.nAll===0?" · no production yet":""}
             </div>}
           </div>;
         })}
@@ -505,10 +567,11 @@ function ZoneActionRow({task,rooms,onUpdate,onDelete,onOpenRoomModal,people,tags
 function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setMemory,peopleEmails,defaultCC,kpis,saveKpis,meetings,saveMeetings,zoneOwners,schedules,saveSchedules,tenders,saveTenders,pkgOwners,onNavTender,readiness,saveReadiness}){
   var mem=memory||{};
   // A "jump here" request left by the tender view takes priority over the remembered state.
-  var jumpZone="",jumpTab="";
+  var jumpZone="",jumpTab="",jumpKpi=useRef(null);
   try{
     jumpZone=localStorage.getItem("pp_zone_cur")||"";
     jumpTab=localStorage.getItem("pp_zone_subtab")||"";
+    if(localStorage.getItem("pp_zone_kpi")){jumpKpi.current=localStorage.getItem("pp_zone_kpi");localStorage.removeItem("pp_zone_kpi");}
     if(jumpZone||jumpTab){localStorage.removeItem("pp_zone_cur");localStorage.removeItem("pp_zone_subtab");}
   }catch(e){}
   const [curZone,setCurZone]=useState((jumpZone&&(zones||[]).indexOf(jumpZone)>=0?jumpZone:"")||mem.curZone||(zones||[])[0]||"");
@@ -534,7 +597,7 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
   const [kpiStart,setKpiStart]=useState("");
   const [kpiEnd,setKpiEnd]=useState("");
   const [kpiParts0,setKpiParts0]=useState("");
-  const [expandedKpi,setExpandedKpi]=useState(null);
+  const [expandedKpi,setExpandedKpi]=useState(jumpKpi.current);
   const [kpiSplit,setKpiSplit]=useState(null);   // KPI whose "split by zone" paste box was opened from its header
   const [showMeetingHistory,setShowMeetingHistory]=useState(false);
   const [showAttendance,setShowAttendance]=useState(false);
@@ -618,7 +681,7 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
   }
   function delKpi(id){if(safeConfirm("Delete this KPI? All recorded weekly progress will be lost."))saveKpis((kpis||[]).filter(function(k){return k.id!==id;}));}
   function updateKpi(id,field,val){
-    saveKpis((kpis||[]).map(function(k){return k.id!==id?k:Object.assign({},k,{[field]:val});}));
+    saveKpis((kpis||[]).map(function(k){return k.id!==id?k:kpiKeepBase(k,Object.assign({},k,{[field]:val}));}));
   }
   function setKpiWeekActual(kpiId,monday,val){
     saveKpis((kpis||[]).map(function(k){
@@ -642,7 +705,21 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
       return Object.assign({},k,{weeklyByPart:bp,weeklyActuals:wa});
     }));
   }
-  function replaceKpi(next){saveKpis((kpis||[]).map(function(k){return k.id===next.id?next:k;}));}
+  function replaceKpi(next){saveKpis((kpis||[]).map(function(k){return k.id===next.id?(next.baseline===null?next:kpiKeepBase(k,next)):k;}));}
+  // Planned quantity of one week: null = back to the distribution, 0 = week off.
+  function setKpiPlanWeek(kpi,monday,v){
+    var o=Object.assign({},kpi.planByWeek||{});
+    if(v===null)delete o[monday];else o[monday]=v;
+    replaceKpi(Object.assign({},kpi,{planByWeek:o}));
+  }
+  function setKpiZero(kpi,mondays){
+    var wa=Object.assign({},kpi.weeklyActuals||{}),bp=Object.assign({},kpi.weeklyByPart||{}),ps=kpiParts(kpi);
+    mondays.forEach(function(m){
+      if(wa[m]!==undefined)return;
+      wa[m]=0;if(ps.length){bp[m]={};ps.forEach(function(p){bp[m][p.id]=0;});}
+    });
+    replaceKpi(Object.assign({},kpi,{weeklyActuals:wa,weeklyByPart:bp}));
+  }
 
   function addTask(){
     if(!qText.trim())return;
@@ -1005,7 +1082,7 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
       <div className="page-actions" style={{marginLeft:"auto"}}>
         {subTab==="actions"&&filteredActions.length>0&&<button className="btn btn-sm" onClick={function(){setShowEmail(true);}}>Report</button>}
         <button className="btn btn-sm" title="Friday pack: programme progress, room by room, procurement delays, the readiness questionnaire for the next 3 weeks and the actions"
-          onClick={function(){openReport("Weekly Zone Report — "+curZone,buildZoneWeeklyReport(curZone,schedules,rooms,tasks,tenders,{readiness:readiness}));}}>🗓 Weekly pack</button>
+          onClick={function(){openReport("Weekly Zone Report — "+curZone,buildZoneWeeklyReport(curZone,schedules,rooms,tasks,tenders,{readiness:readiness,kpis:zoneKpis}));}}>🗓 Weekly pack</button>
       </div>
     </div>
 
@@ -1315,7 +1392,7 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
           var pace=kpiPace(kpi,weeks),latestDone=pace.now;
           var pctDone=kpi.totalTarget>0&&latestDone?Math.min(100,Math.round(latestDone.actualCum/kpi.totalTarget*100)):0;
           var isOpen=expandedKpi===kpi.id;
-          var behindSchedule=pace.behind;
+          var behindSchedule=pace.behind,st=kpiStatus(kpi,weeks,pace),nMiss=weeks.filter(function(w){return w.missing;}).length;
           return <div key={kpi.id} className="card" style={{marginBottom:10,padding:0,overflow:"hidden"}}>
             <div onClick={function(){setExpandedKpi(isOpen?null:kpi.id);}} style={{display:"flex",alignItems:"center",gap:16,padding:"12px 16px",cursor:"pointer",background:isOpen?"#fafaf8":"#fff",flexWrap:"wrap",boxShadow:"inset 3px 0 0 "+(pctDone>=100?"var(--green)":behindSchedule?"var(--red)":"var(--ink-4)")}}>
               <span style={{fontSize:11,color:"var(--ink-3)"}}>{isOpen?"▾":"▸"}</span>
@@ -1326,7 +1403,9 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
               <div className="meter" style={{width:140}}><i className={pctDone>=100?"good":behindSchedule?"bad":""} style={{width:pctDone+"%"}}/></div>
               <div style={{textAlign:"right",minWidth:110}}>
                 <div className="num" style={{fontSize:16,fontWeight:500,color:pctDone>=100?"var(--green)":behindSchedule?"var(--red)":"var(--ink)"}}>{pctDone}%</div>
-                <div style={{fontSize:11,color:behindSchedule?"var(--red)":"var(--ink-3)"}}>{!latestDone?"Not started":pctDone>=100?"Done":behindSchedule?"Behind schedule":"On schedule"}</div>
+                <div style={{fontSize:11,color:st.col}}>{st.label}</div>
+                {pace.finish&&<div style={{fontSize:11,color:kpiDelayCol(pace.finish.delay)}}>finish {fmtDate(pace.finish.monday)} · {kpiDelayTxt(pace.finish.delay)}</div>}
+                {nMiss>0&&<div style={{fontSize:11,color:"var(--amber)"}}>{nMiss} week{nMiss>1?"s":""} not entered</div>}
               </div>
             </div>
 
@@ -1357,59 +1436,45 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
                 {!kpiParts(kpi).length&&<button className="btn btn-sm" title="Split this KPI into zones with their own theoretical quantity (paste from Excel or add zones one by one)" onClick={function(){setKpiSplit(kpi.id);setTimeout(function(){var el=document.getElementById("kpi-zones-"+kpi.id);if(el)el.scrollIntoView({behavior:"smooth",block:"center"});},60);}}>✂ Split by zone</button>}
                 <button className="btn btn-sm btn-danger" onClick={function(){delKpi(kpi.id);}}>Delete</button>
               </div>
-              {kpiParts(kpi).length?<KpiZoneCurves kpi={kpi} weeks={weeks}/>:<KPICurveChart kpi={kpi} weeks={weeks}/>}
+              <KpiForecast kpi={kpi} weeks={weeks} pace={pace}/>
+              <KpiMissing weeks={weeks} onZero={function(l){setKpiZero(kpi,l);}}/>
+              {kpiParts(kpi).length?<KpiZoneCurves kpi={kpi} weeks={weeks}/>:<React.Fragment>
+                <KpiCurve key={weeks.length?"on":"off"} kpi={kpi} weeks={weeks} pace={pace} base={kpi.baseline} unit={kpi.unit||""}/>
+                <KpiCurvePrint weeks={weeks} pace={pace} base={kpi.baseline} unit={kpi.unit||""}/></React.Fragment>}
+              <KpiPlanPanel kpi={kpi} weeks={weeks} schedules={schedules} onSave={replaceKpi}/>
               <div id={"kpi-zones-"+kpi.id}>
                 <KpiZonesPanel key={kpi.id+(kpiSplit===kpi.id?"|s":"")} kpi={kpi} onSave={replaceKpi} startPaste={kpiSplit===kpi.id}/>
               </div>
 
-              {(function(){
-                if(!latestDone)return null;
-                var remaining=pace.remaining,neededRate=pace.needed,avgRate=pace.avg,weeksLeftInPlan=pace.weeksLeft,fin=pace.avgFinish;
-                var projFinishLabel=remaining<=0?"Target already reached":fin?fmtDate(fin.monday):avgRate>0?"—":"No progress yet";
-                var isLateVsPlan=remaining>0&&!!fin&&fin.late;
-                return <div className="kpi-strip">
-                  <div className={"kpi"+(remaining<=0?" good":"")}>
-                    <div className="kpi-l">Remaining to do</div>
-                    <div className="kpi-v" style={{fontSize:17}}>{remaining<=0?"Done":remaining.toLocaleString()}{remaining>0&&<small>{kpi.unit}</small>}</div>
-                  </div>
-                  <div className="kpi">
-                    <div className="kpi-l">Current avg. pace</div>
-                    <div className="kpi-v" style={{fontSize:17}}>{avgRate.toLocaleString(undefined,{maximumFractionDigits:1})}<small>{kpi.unit}/week</small></div>
-                    <div className="kpi-s" title="Completed weeks only, from the first week with production">since the first production{pace.last3>0?" · last 3 weeks "+kpiFmt(pace.last3):""}</div>
-                  </div>
-                  <div className={"kpi"+(weeksLeftInPlan<=0&&remaining>0?" bad":"")}>
-                    <div className="kpi-l">Rate needed to finish on time</div>
-                    <div className="kpi-v" style={{fontSize:17}}>{neededRate===null?"Plan end passed":remaining<=0?"Done":neededRate.toLocaleString(undefined,{maximumFractionDigits:1})}{neededRate!==null&&remaining>0&&<small>{kpi.unit}/week</small>}</div>
-                  </div>
-                  <div className={"kpi"+(isLateVsPlan?" bad":"")}>
-                    <div className="kpi-l" title="Week in which the target is reached at the average pace">Projected finish (avg. pace)</div>
-                    <div className="kpi-v" style={{fontSize:17}}>{projFinishLabel}</div>
-                    {isLateVsPlan&&<div className="kpi-s" style={{color:"var(--red)"}}>After planned end</div>}
-                  </div>
-                </div>;
-              })()}
-
               <div style={{fontSize:10,fontWeight:800,color:"#aaa",textTransform:"uppercase",marginBottom:6}}>Weekly actuals</div>
-              {(function(){var parts=kpiParts(kpi);var bp=kpi.weeklyByPart||{};return <div style={{maxHeight:parts.length?360:260,overflow:"auto",border:"1px solid #e8e6df",borderRadius:8}}>
+              {(function(){var parts=kpiParts(kpi);var bp=kpi.weeklyByPart||{};return <div className="kpi-wk-box" style={{maxHeight:parts.length?360:260,overflow:"auto",border:"1px solid #e8e6df",borderRadius:8}}>
                 <table className="tbl" style={{fontSize:11}}>
-                  <thead><tr><th>Week</th><th style={{textAlign:"right"}}>Planned cum.</th>{parts.map(function(p){return <th key={p.id} style={{textAlign:"right",whiteSpace:"nowrap"}} title={"Theoretical "+kpiFmt(p.target)+" "+(kpi.unit||"")}>{p.name}</th>;})}<th style={{textAlign:"right"}}>Actual this week</th><th style={{textAlign:"right"}}>Actual cum.</th><th style={{textAlign:"right"}}>Gap</th></tr></thead>
+                  <thead><tr><th>Week</th><th style={{textAlign:"right"}} title="Type a quantity to fix a week: the rest of the target goes to the other weeks. ⏸ = week off.">Planned this week</th><th style={{textAlign:"right"}}>Planned cum.</th>{parts.map(function(p){return <th key={p.id} style={{textAlign:"right",whiteSpace:"nowrap"}} title={"Theoretical "+kpiFmt(p.target)+" "+(kpi.unit||"")}>{p.name}</th>;})}<th style={{textAlign:"right"}}>Actual this week</th><th style={{textAlign:"right"}}>Actual cum.</th><th style={{textAlign:"right"}}>Gap</th></tr></thead>
                   <tbody>
                     {weeks.map(function(w){
                       var hasData=w.isPast||w.typed;
                       var gap=w.actualCum-w.plannedCum;
-                      return <tr key={w.monday} style={{background:w.isCurrent?"#faf3e0":"#fff"}}>
-                        <td style={{whiteSpace:"nowrap"}}>{fmtDate(w.monday)}{w.isCurrent?" (current)":""}{w.afterEnd&&<span style={{fontSize:10,color:"var(--red)",marginLeft:4}}>after planned end</span>}</td>
+                      return <tr key={w.monday} style={{background:w.isCurrent?"#faf3e0":w.missing?"#fff9ec":w.off?"#f5f3ee":"#fff"}}>
+                        <td style={{whiteSpace:"nowrap"}}>{fmtDate(w.monday)}{w.isCurrent?" (current)":""}{w.afterEnd&&<span style={{fontSize:10,color:"var(--red)",marginLeft:4}}>after planned end</span>}{w.missing&&<span style={{fontSize:10,color:"var(--amber)",marginLeft:4}}>not entered</span>}{w.off&&<span style={{fontSize:10,color:"var(--ink-3)",marginLeft:4}}>week off</span>}</td>
+                        <td style={{textAlign:"right",whiteSpace:"nowrap",color:"#888"}}>
+                          {parts.length||!w.inPlan?(w.inPlan?kpiFmt(w.plannedThis):"—")
+                            :<input type="text" inputMode="decimal" key={w.monday+"|"+w.pinned+"|"+w.plannedThis} defaultValue={kpiFmt(w.plannedThis)} title={w.pinned?"Typed by hand — empty it to go back to the distribution":"From the distribution — type to fix this week"}
+                              onKeyDown={function(e){if(e.key==="Enter")e.target.blur();}}
+                              onBlur={function(e){var t=e.target.value.trim();if(t===kpiFmt(w.plannedThis))return;if(t===""){if(w.pinned)setKpiPlanWeek(kpi,w.monday,null);else e.target.value=kpiFmt(w.plannedThis);return;}var v=kpiNum(t);if(isNaN(v)||v<0){e.target.value=kpiFmt(w.plannedThis);return;}setKpiPlanWeek(kpi,w.monday,v);}}
+                              style={{width:64,padding:"4px 4px",fontSize:11,textAlign:"right",color:w.pinned?"var(--ink)":"#999",fontWeight:w.pinned?700:400,background:w.pinned?"#fffaf0":"#fff"}}/>}
+                          {(w.inPlan||w.off||!w.isPast)&&<button className="sched-noprint" title={w.off?"Working week again":"Week off: nothing planned, not counted in the pace"} onClick={function(){setKpiPlanWeek(kpi,w.monday,w.off?null:0);}} style={{background:"none",border:"none",cursor:"pointer",padding:"0 4px",fontSize:12,opacity:w.off?1:.35}}>{w.off?"▶":"⏸"}</button>}
+                        </td>
                         <td style={{textAlign:"right",color:"#888"}}>{w.plannedCum.toLocaleString()}</td>
                         {parts.map(function(p){var v=(bp[w.monday]||{})[p.id];return <td key={p.id} style={{textAlign:"right"}}>
-                          <input type="text" inputMode="decimal" defaultValue={v==null?"":v} key={w.monday+p.id+"|"+(v==null?"":v)} onBlur={function(e){var nv=e.target.value.trim();if(nv===(v==null?"":String(v)))return;if(nv!==""&&isNaN(kpiNum(nv))){e.target.value=v==null?"":v;return;}setKpiWeekPart(kpi.id,w.monday,p.id,nv);}} onKeyDown={function(e){if(e.key==="Enter")e.target.blur();}} placeholder="0" style={{width:58,padding:"4px 4px",fontSize:11,textAlign:"right"}}/>
+                          <input type="text" inputMode="decimal" defaultValue={v==null?"":v} key={w.monday+p.id+"|"+(v==null?"":v)} onBlur={function(e){var nv=e.target.value.trim();if(nv===(v==null?"":String(v)))return;if(nv!==""&&isNaN(kpiNum(nv))){e.target.value=v==null?"":v;return;}setKpiWeekPart(kpi.id,w.monday,p.id,nv);}} onKeyDown={function(e){if(e.key==="Enter")e.target.blur();}} placeholder="–" style={{width:58,padding:"4px 4px",fontSize:11,textAlign:"right"}}/>
                         </td>;})}
                         <td style={{textAlign:"right"}}>
                           {parts.length&&(bp[w.monday]||(kpi.weeklyActuals||{})[w.monday]===undefined)
                             ?<b>{w.actualThis?kpiFmt(w.actualThis):""}</b>
-                            :<input type="number" value={w.typed?kpi.weeklyActuals[w.monday]:""} title={parts.length?"Typed as a total before the breakdown by zone (unallocated)":""} onChange={function(e){setKpiWeekActual(kpi.id,w.monday,e.target.value);}} placeholder="0" style={{width:80,padding:"5px 5px",fontSize:11,textAlign:"right"}}/>}
+                            :<input type="number" value={w.typed?kpi.weeklyActuals[w.monday]:""} title={parts.length?"Typed as a total before the breakdown by zone (unallocated)":""} onChange={function(e){setKpiWeekActual(kpi.id,w.monday,e.target.value);}} placeholder="–" style={{width:80,padding:"5px 5px",fontSize:11,textAlign:"right"}}/>}
                         </td>
                         <td style={{textAlign:"right",fontWeight:700,color:!w.isPast?"var(--ink-3)":w.actualCum>=w.plannedCum?"#1e6b3a":"#b3302a"}}>{w.actualCum.toLocaleString()}</td>
-                        <td style={{textAlign:"right",fontWeight:700,color:!hasData||w.isCurrent?"#bbb":gap>=0?"#1e6b3a":"#b3302a"}}>{w.isCurrent?"in progress":!hasData?"—":(gap>0?"+":"")+kpiFmt(gap)}</td>
+                        <td style={{textAlign:"right",fontWeight:700,color:!hasData||w.missing||w.isCurrent?"#bbb":gap>=0?"#1e6b3a":"#b3302a"}}>{w.isCurrent?"in progress":!hasData||w.missing?"—":(gap>0?"+":"")+kpiFmt(gap)}</td>
                       </tr>;
                     })}
                   </tbody>
