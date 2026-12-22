@@ -1053,6 +1053,10 @@ function PurchasesPanel({td,updTd,afterSave,focus}){
   function del(p,i){
     if(!mayDelete()&&!isAppAdmin((window._currentUser||{}).name)){safeAlert("Deleting is not allowed for your account.");return;}
     if(!safeConfirm("Remove \""+purchaseName(p,i)+"\" and its ACC / Aconex history?"))return;
+    // the stock PO made from this purchase keeps its last number, dates and supplier
+    var S=window._ppInv;
+    if(S&&S.canEdit&&(S.pos||[]).some(function(x){return x.purchase&&x.purchase.purchaseId===p.id;}))
+      S.savePos(S.pos.map(function(x){return x.purchase&&x.purchase.purchaseId===p.id?Object.assign({},x,invPurchaseFields({td:td,p:p,i:i}),{purchase:null}):x;}));
     save(list.filter(function(x){return x.id!==p.id;}));
   }
   function approval(doc){
@@ -1218,6 +1222,7 @@ function PurchasesPanel({td,updTd,afterSave,focus}){
             <input type="text" value={p.note||""} placeholder="Note…" disabled={ro} onChange={function(e){updP(p.id,{note:e.target.value});}}
               style={Object.assign({},inp,{flex:"1 1 200px"})}/>
           </div>
+          <PurchaseStock td={td} p={p} i={i} onDelivered={function(d){updP(p.id,{deliveryDone:d});}}/>
           {matNames.length>0&&<div style={{fontSize:10.5,color:"#9b968b",marginTop:6}}>MAR followed on: {matNames.join(", ")}</div>}
         </div>}
       </div>;
@@ -7584,6 +7589,28 @@ function QualityDocsView({tenders,packages,saveTenders,onNavTender,onNavZone,mem
   </div>;
 }
 
+// On site need and expected delivery of ONE material: the purchase(s) that bring it (delivered,
+// else delivery target, else PO date + lead time), otherwise the delivery forecast of its Package.
+// Late / tight: the one rule procDeliveryState.
+function matDelivery(td,mat){
+  var t=today(),nd=tenderNeedDate(td,t),o={need:nd.date,next:nd.next,date:"",src:"",done:false,overdue:false,k:"",st:null};
+  var ps=(td.purchases||[]).filter(function(p){return mat.id&&(p.materialIds||[]).indexOf(mat.id)>=0;});
+  var open=ps.filter(function(p){return !isValidDate(p.deliveryDone);});
+  if(ps.length&&!open.length){o.done=true;o.src="purchase";o.date=ps.map(function(p){return p.deliveryDone;}).sort().pop();}
+  else if(isValidDate(td.deliveredOn)){o.done=true;o.src="package";o.date=td.deliveredOn;}
+  else{
+    var ds=open.map(function(p){return isValidDate(p.deliveryTarget)?p.deliveryTarget:isValidDate(p.poDate)&&parseLeadDays(mat.leadTime)?addCalDays(p.poDate,parseLeadDays(mat.leadTime)):"";});
+    if(ds.length&&ds.every(Boolean)){o.src="purchase";o.date=ds.sort().pop();o.overdue=o.date<t;}
+    else if(!ppNoDelivery(td)){var c=null;try{c=calcProcurement(td);}catch(e){}if(c&&isValidDate(c.deliveryDate)){o.date=c.deliveryDate;o.src="package";}}
+  }
+  if(td.cancelled)return o;
+  if(o.done){o.k="done";return o;}
+  if(procClosedOf(td)){o.k="closed";return o;}
+  if(o.need&&o.need<t&&tenderStartedOnSite(td)&&!o.overdue){o.k="started";return o;}
+  o.st=procDeliveryState(o.overdue?t:o.date,o.need);
+  o.k=o.overdue?"late":!o.st?"":o.st.late?"late":o.st.tight?"tight":"ok";
+  return o;
+}
 function MaterialsView({tenders,packages,people,saveTenders,onNavTender,memory,setMemory,tasks,saveTasks,pkgOwners}){
   // Everything about a MAR / MSS is edited here too — status, submission and its reference,
   // real dates, client code, resubmission — through the same writers as the package sheet
@@ -7618,7 +7645,9 @@ function MaterialsView({tenders,packages,people,saveTenders,onNavTender,memory,s
   var MAT_FILTERS={prep:"Under preparation",none:"Not submitted",pending:"With client",returned:"To resubmit",approved:"Approved"};
   const [fStatus,setFStatus]=useState(MAT_FILTERS[mem.fStatus]?mem.fStatus:"all");
   const [q,setQ]=useState(mem.q||"");
-  useEffect(function(){if(setMemory)setMemory({fPkg:fPkg,fTender:fTender,fStatus:fStatus,q:q});},[fPkg,fTender,fStatus,q]);
+  const [fDel,setFDel]=useState(mem.fDel||"");            // "" | late | tight
+  const [sort,setSort]=useState(mem.sort||"");            // "" | need | date | margin
+  useEffect(function(){if(setMemory)setMemory({fPkg:fPkg,fTender:fTender,fStatus:fStatus,q:q,fDel:fDel,sort:sort});},[fPkg,fTender,fStatus,q,fDel,sort]);
 
   // Filter key of one document: its submission state, or "prep" / "none" before it is sent.
   function docKey(r,k){
@@ -7656,7 +7685,7 @@ function MaterialsView({tenders,packages,people,saveTenders,onNavTender,memory,s
     if(fPkg!=="all"&&td.package!==fPkg)return;
     if(fTender!=="all"&&td.id!==fTender)return;
     (td.materials||[]).forEach(function(mat,mi){
-      rows.push({td:td,mat:mat,mi:mi});
+      rows.push({td:td,mat:mat,mi:mi,dl:matDelivery(td,mat)});
     });
   });
 
@@ -7667,6 +7696,11 @@ function MaterialsView({tenders,packages,people,saveTenders,onNavTender,memory,s
     }
     return true;
   });
+  var nDel={late:0,tight:0};filtered.forEach(function(r){if(nDel[r.dl.k]!==undefined)nDel[r.dl.k]++;});
+  if(fDel)filtered=filtered.filter(function(r){return r.dl.k===fDel;});
+  if(sort)filtered=filtered.slice().sort(function(a,b){
+    var v=function(r){return sort==="margin"?(r.dl.st?r.dl.st.gap:r.dl.overdue?-9e3:9e4):(r.dl[sort]||"9999");},x=v(a),y=v(b);return x<y?-1:x>y?1:0;});
+  function sortTh(k,label,tip){return <th title={tip} style={{cursor:"pointer",whiteSpace:"nowrap"}} onClick={function(){setSort(sort===k?"":k);}}>{label}{sort===k?" ▲":""}</th>;}
 
   function updMat(td,mi,field,val){
     if(blockIfReadOnly())return;
@@ -7703,7 +7737,7 @@ function MaterialsView({tenders,packages,people,saveTenders,onNavTender,memory,s
     <div className="page-hdr">
       <div>
         <div className="page-title">Materials</div>
-        <div className="page-sub">{filtered.length} materials across {new Set(filtered.map(function(r){return r.td.id;})).size} packages — MSS / MAR edited here: status, submissions and references, dates, client codes</div>
+        <div className="page-sub">{filtered.length} materials across {new Set(filtered.map(function(r){return r.td.id;})).size} packages — need on site against expected delivery; MSS / MAR edited here: status, submissions and references, dates, client codes</div>
       </div>
       <button className="btn btn-gold" onClick={handleAddClick}>＋ Add Material</button>
     </div>
@@ -7744,19 +7778,22 @@ function MaterialsView({tenders,packages,people,saveTenders,onNavTender,memory,s
         <option value="all">All statuses</option>
         {Object.keys(MAT_FILTERS).map(function(k){return <option key={k} value={k}>{MAT_FILTERS[k]}</option>;})}
       </select>
-      {(fPkg!=="all"||fTender!=="all"||fStatus!=="all"||q)&&
-        <button className="btn btn-sm" onClick={function(){setFPkg("all");setFTender("all");setFStatus("all");setQ("");}}>✕ Reset</button>}
+      <button className={"fchip"+(fDel==="late"?" on":"")} onClick={function(){setFDel(fDel==="late"?"":"late");}} title="Expected after the week it is needed on site, or delivery target passed">🚚 Late delivery ({nDel.late})</button>
+      <button className={"fchip"+(fDel==="tight"?" on":"")} onClick={function(){setFDel(fDel==="tight"?"":"tight");}} title="Less than 21 days between the delivery and the need">Tight ({nDel.tight})</button>
+      {(fPkg!=="all"||fTender!=="all"||fStatus!=="all"||q||fDel)&&
+        <button className="btn btn-sm" onClick={function(){setFPkg("all");setFTender("all");setFStatus("all");setQ("");setFDel("");}}>✕ Reset</button>}
     </div>
 
     {filtered.length===0
       ?<div className="empty"><div className="empty-ico">🏗️</div><div className="empty-txt">No materials found.</div></div>
-      :<div style={{background:"#fff",borderRadius:12,border:"1px solid #ede9e3",overflow:"hidden"}}>
+      :<div style={{background:"#fff",borderRadius:12,border:"1px solid #ede9e3",overflowX:"auto"}}>
         <table className="tbl tbl-cards" style={{width:"100%",borderCollapse:"collapse"}}>
           <thead>
             <tr>
-              <th>Package</th><th>Dept.</th><th>Material</th><th>Lead time</th>
-              <th>MSS</th><th>MSS Target</th><th style={{textAlign:"center"}}>MSS Act.</th>
-              <th>MAR</th><th>MAR Target</th><th style={{textAlign:"center"}}>MAR Act.</th>
+              <th>Package</th><th>Material</th><th>Lead time</th>
+              {sortTh("need","Need on site","Target start of the Package, or its next schedule task. Click to sort")}{sortTh("date","Delivery","Purchase: delivered, target, or PO date + lead time. Otherwise the delivery forecast of the Package. Click to sort")}{sortTh("margin","Margin","Need on site − delivery. Click to sort, worst first")}
+              <th>MSS</th><th title="Target date, and open actions on this document">MSS Target</th>
+              <th>MAR</th><th title="Target date, and open actions on this document">MAR Target</th>
               <th style={{minWidth:180}} title="Free note on this material (MSS / MAR) — saved when you leave the field">Notes</th>
             </tr>
           </thead>
@@ -7766,21 +7803,22 @@ function MaterialsView({tenders,packages,people,saveTenders,onNavTender,memory,s
               return <React.Fragment key={r.td.id+"_"+r.mi}><tr style={{verticalAlign:"top"}}>
                 <td data-l="Package" style={{fontSize:11,whiteSpace:"nowrap"}}>
                   <button onClick={function(){if(onNavTender)onNavTender(r.td.id,"materials");}} style={{background:"none",border:"none",cursor:"pointer",color:"#3949ab",fontSize:11,fontWeight:500,textDecoration:"underline",padding:0,fontFamily:"inherit"}}>{r.td.title}</button>
+                  {r.td.package&&<div style={{fontSize:10,color:"#888"}}>{r.td.package}</div>}
                 </td>
-                <td data-l="Dept." style={{fontSize:11,color:"#888"}}>{r.td.package||"—"}</td>
                 <td data-l="Material" className="card-main" style={{minWidth:140}}>
                   <input type="text" value={r.mat.name||""} onChange={function(e){updMat(r.td,r.mi,"name",e.target.value);}} placeholder="Material name" style={{width:"100%",padding:"3px 6px",fontSize:11,border:"1px solid #e8e6df",borderRadius:4,fontWeight:600,boxSizing:"border-box"}}/>
                   <label style={{display:"flex",alignItems:"center",gap:4,cursor:"pointer",textTransform:"none",letterSpacing:"normal",fontSize:10.5,fontWeight:500,margin:"4px 0 0",fontFamily:"inherit"}}
                     title={cyclesOfMat(r.mat,"mss").length&&!r.mat.hasMSS?"This MSS already has submissions, so it stays listed":"This material requires a Material Submission Sheet"}>
                     <input type="checkbox" checked={!!r.mat.hasMSS} onChange={function(e){updMat(r.td,r.mi,"hasMSS",e.target.checked);}} style={{width:12,height:12}}/>MSS required</label>
                 </td>
-                <td data-l="Lead time"><input type="text" value={r.mat.leadTime||""} onChange={function(e){updMat(r.td,r.mi,"leadTime",e.target.value);}} placeholder="e.g. 12 wks" style={{width:80,fontSize:11,padding:"3px 5px",border:"1px solid #e8e6df",borderRadius:4}}/></td>
+                <td data-l="Lead time"><input type="text" key={"lt"+(r.mat.leadTime||"")} defaultValue={r.mat.leadTime||""} onKeyDown={function(e){if(e.key==="Enter")e.target.blur();}} onBlur={function(e){if(e.target.value!==(r.mat.leadTime||""))updMat(r.td,r.mi,"leadTime",e.target.value);}} placeholder="e.g. 12 wks" style={{width:80,fontSize:11,padding:"3px 5px",border:"1px solid #e8e6df",borderRadius:4}}/></td>
+                <td data-l="Need on site" style={{fontSize:11,whiteSpace:"nowrap"}}>{r.dl.need?fmtDate(r.dl.need):<span style={{color:"#999"}}>no date</span>}{r.dl.next&&<div style={{fontSize:10,color:"#888"}}>next task</div>}</td>
+                <td data-l="Delivery" style={{fontSize:11,whiteSpace:"nowrap"}}>{r.dl.date?<b style={{color:r.dl.done?"#1e6b3a":undefined}}>{r.dl.done?"✓ ":""}{fmtDate(r.dl.date)}</b>:<span style={{color:"#999"}}>—</span>}{r.dl.date&&<div style={{fontSize:10,color:"#888"}}>{r.dl.src==="purchase"?(r.dl.done?"purchase":"purchase target"):r.dl.done?"Package delivered":"Package forecast"}</div>}</td>
+                <td data-l="Margin" style={{fontSize:11,whiteSpace:"nowrap",fontWeight:700,color:r.dl.k==="late"?"#b3302a":r.dl.k==="tight"?"#b35c00":r.dl.k==="ok"||r.dl.k==="done"?"#1e6b3a":"#999"}}>{r.dl.k==="done"?"delivered":r.dl.k==="closed"?"closed":r.dl.k==="started"?"started":r.dl.overdue?"target passed, "+Math.round((parseISODate(today())-parseISODate(r.dl.date))/86400000)+" d":!r.dl.st?"—":r.dl.st.late?r.dl.st.weeksLate+" wk late":r.dl.st.gap+" d"}</td>
                 <td data-l="MSS" style={{minWidth:120}}>{docCell(r,"mss")}</td>
-                <td data-l="MSS target"><input type="date" min="1990-01-01" max="2200-12-31" value={r.mat.mssTarget||""} onChange={function(e){updMat(r.td,r.mi,"mssTarget",e.target.value);}} style={{fontSize:10,padding:"2px 5px",border:"1px solid #e8e6df",borderRadius:4}}/></td>
-                <td data-l="MSS actions" style={{textAlign:"center"}}>{(function(){var s=docActionStats(r.td.id,r.mat.id,"MSS");return s.n===0?<span style={{color:"#ddd",fontSize:10}}>—</span>:<span style={{fontSize:10,fontWeight:700,padding:"1px 6px",borderRadius:8,background:s.late>0?"#fbe6e8":"#f0ede6",color:s.late>0?"#b3302a":"#666"}}>⚑ {s.n}{s.late>0?" ⚠":""}</span>;})()}</td>
+                <td data-l="MSS target"><input type="date" min="1990-01-01" max="2200-12-31" value={r.mat.mssTarget||""} onChange={function(e){updMat(r.td,r.mi,"mssTarget",e.target.value);}} style={{fontSize:10,padding:"2px 5px",border:"1px solid #e8e6df",borderRadius:4}}/>{(function(){var s=docActionStats(r.td.id,r.mat.id,"MSS");return s.n===0?null:<span title="Open actions" style={{display:"inline-block",marginTop:3,fontSize:10,fontWeight:700,padding:"1px 6px",borderRadius:8,background:s.late>0?"#fbe6e8":"#f0ede6",color:s.late>0?"#b3302a":"#666"}}>⚑ {s.n}{s.late>0?" ⚠":""}</span>;})()}</td>
                 <td data-l="MAR" style={{minWidth:120}}>{docCell(r,"mar")}</td>
-                <td data-l="MAR target"><input type="date" min="1990-01-01" max="2200-12-31" value={r.mat.marTarget||""} onChange={function(e){updMat(r.td,r.mi,"marTarget",e.target.value);}} style={{fontSize:10,padding:"2px 5px",border:"1px solid #e8e6df",borderRadius:4}}/></td>
-                <td data-l="MAR actions" style={{textAlign:"center"}}>{(function(){var s=docActionStats(r.td.id,r.mat.id,"MAR");return s.n===0?<span style={{color:"#ddd",fontSize:10}}>—</span>:<span style={{fontSize:10,fontWeight:700,padding:"1px 6px",borderRadius:8,background:s.late>0?"#fbe6e8":"#f0ede6",color:s.late>0?"#b3302a":"#666"}}>⚑ {s.n}{s.late>0?" ⚠":""}</span>;})()}</td>
+                <td data-l="MAR target"><input type="date" min="1990-01-01" max="2200-12-31" value={r.mat.marTarget||""} onChange={function(e){updMat(r.td,r.mi,"marTarget",e.target.value);}} style={{fontSize:10,padding:"2px 5px",border:"1px solid #e8e6df",borderRadius:4}}/>{(function(){var s=docActionStats(r.td.id,r.mat.id,"MAR");return s.n===0?null:<span title="Open actions" style={{display:"inline-block",marginTop:3,fontSize:10,fontWeight:700,padding:"1px 6px",borderRadius:8,background:s.late>0?"#fbe6e8":"#f0ede6",color:s.late>0?"#b3302a":"#666"}}>⚑ {s.n}{s.late>0?" ⚠":""}</span>;})()}</td>
                 <td data-l="Notes"><DocNoteInput value={r.mat.note||""} onCommit={function(v){updMat(r.td,r.mi,"note",v);}}/></td>
               </tr>
               {openKinds.map(function(k){

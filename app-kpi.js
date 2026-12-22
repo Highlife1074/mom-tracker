@@ -238,10 +238,10 @@ function KpiForecast({kpi,weeks,pace,schedules}){
   </div>;
 }
 // Weeks nobody filled: a forgotten week and a week without production are not the same thing.
-function KpiMissing({weeks,onZero}){
+function KpiMissing({weeks,onZero,con}){
   var l=weeks.filter(function(w){return w.missing;});if(!l.length)return null;
   return <div className="sched-noprint" style={{fontSize:12,color:"#8a4b00",background:"#fff4dc",border:"1px solid #f0d9a8",borderRadius:8,padding:"6px 10px",margin:"0 0 10px",display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
-    <span>⚠ <b>{l.length} week{l.length>1?"s":""} not entered</b>: {l.slice(0,8).map(function(w){return fmtDate(w.monday).slice(0,5);}).join(", ")}{l.length>8?"…":""}. Left out of the pace. Type the quantity below, or 0 if nothing was done.</span>
+    <span>⚠ <b>{l.length} week{l.length>1?"s":""} not entered</b>: {l.slice(0,8).map(function(w){return fmtDate(w.monday).slice(0,5);}).join(", ")}{l.length>8?"…":""}. Left out of the pace. {con?"No pour is recorded in Concrete since "+(con.last?fmtDate(con.last):"the start")+": is the register up to date?":"Type the quantity below, or 0 if nothing was done."}</span>
     {onZero&&<button className="btn btn-sm" onClick={function(){if(safeConfirm("Enter 0 for "+(l.length>1?"these "+l.length+" weeks":"this week")+"?\n\n"+l.map(function(w){return fmtDate(w.monday);}).join(", ")))onZero(l.map(function(w){return w.monday;}));}}>Set to 0</button>}
   </div>;
 }
@@ -414,5 +414,93 @@ function KpiDashCard({kpis,onOpen,onAll}){
       <td><b>{r.k.name}</b> <span style={{color:"var(--ink-3)"}}>· {r.k.zone}</span></td><td style={{textAlign:"right"}}>{r.pct}%</td>
       <td style={{whiteSpace:"nowrap"}}>{r.pace.finish?"finish "+fmtDate(r.pace.finish.monday):"no forecast"} {r.pace.finish&&<b style={{color:kpiDelayCol(r.pace.finish.delay)}}>{kpiDelayTxt(r.pace.finish.delay)}</b>}</td>
       <td style={{color:r.st.col,fontWeight:600}}>{r.st.label}</td></tr>;})}</tbody></table>}
+  </div>;
+}
+
+// ---------------------------------------------------------------- concrete pours → KPI
+// kpi.conLink = {wbs:{wbsId: partId | ""}}: the KPI takes its weekly quantities from the pours of
+// these concrete WBS (all types, m³), never typed twice. App gives kpiFromPours(kpis, pours) to
+// every view and saves through kpiStoreRaw, so the quantities typed before the link stay stored
+// untouched and come back when it is removed. A KPI split by zone needs the zone of each WBS.
+// A week without a pour is a real 0 up to the last pour of the whole register, "not entered" after.
+function kpiConIds(k){return Object.keys((k&&k.conLink&&k.conLink.wbs)||{});}
+var _kpiLive={k:null,p:null,d:"",out:null},_kpiRaw=new WeakMap();
+function kpiFromPours(kpis,pours){
+  var t=today();if(_kpiLive.k===kpis&&_kpiLive.p===pours&&_kpiLive.d===t)return _kpiLive.out;
+  var by=null,last="";
+  var out=(kpis||[]).map(function(k){
+    var ids=kpiConIds(k);if(!ids.length)return k;
+    if(!by){by={};(pours||[]).forEach(function(p){if(!isValidDate(p.date)||p.date>t)return;(by[p.wbsId]=by[p.wbsId]||[]).push(p);if(p.date>last)last=p.date;});}
+    var parts=kpiParts(k),pid={},wa={},bp={},r3=function(v){return Math.round(v*1000)/1000;};parts.forEach(function(p){pid[p.id]=1;});
+    ids.forEach(function(id){
+      var z=k.conLink.wbs[id];if(parts.length&&!pid[z])return;
+      (by[id]||[]).forEach(function(p){
+        var q=(p.lines||[]).reduce(function(s,l){return s+_invNum(l.qty);},0),o={};
+        conSpread(q,p.from||p.date,p.date,o,true);
+        Object.keys(o).forEach(function(m){wa[m]=(wa[m]||0)+o[m];if(parts.length){if(!bp[m])bp[m]={};bp[m][z]=(bp[m][z]||0)+o[m];}});
+      });
+    });
+    if(last&&isValidDate(k.startDate))for(var m=kpiMonday(k.startDate),e=kpiMonday(last),i=0;m<=e&&i<KPI_MAX_WEEKS;m=addCalDays(m,7),i++)if(wa[m]===undefined)wa[m]=0;
+    Object.keys(wa).forEach(function(m){wa[m]=r3(wa[m]);if(parts.length){var w=bp[m]||{};bp[m]={};parts.forEach(function(p){bp[m][p.id]=r3(w[p.id]||0);});}});
+    var live=Object.assign({},k,{weeklyActuals:wa,weeklyByPart:parts.length?bp:{},_con:{last:last}});
+    _kpiRaw.set(live,k);return live;
+  });
+  _kpiLive={k:kpis,p:pours,d:t,out:out};return out;
+}
+function kpiStoreRaw(list,stored){
+  var by={};(stored||[]).forEach(function(k){by[k.id]=k;});
+  return list.map(function(k){
+    if(!k._con)return k;
+    if(_kpiRaw.has(k)&&by[k.id])return by[k.id];             // not touched
+    var o=Object.assign({},k),r=by[k.id]||{};delete o._con;
+    ["weeklyActuals","weeklyByPart"].forEach(function(f){if(r[f]===undefined)delete o[f];else o[f]=r[f];});
+    if(!o.weeklyActuals)o.weeklyActuals={};
+    return o;
+  });
+}
+function kpiWbsQty(w){var s=function(m){return Object.keys(m||{}).reduce(function(a,t){return a+_invNum(m[t]);},0);};return s(w.dwg)||s(w.theo);}
+function KpiPourPanel({kpi,conWbs,onSave}){
+  const [sel,setSel]=useState(null);            // {wbsId: partId} while choosing
+  const [q,setQ]=useState("");
+  var ids=kpiConIds(kpi),parts=kpiParts(kpi),by={};(conWbs||[]).forEach(function(w){by[w.id]=w;});
+  if(!ids.length&&!(conWbs||[]).length)return null;
+  var link=(kpi.conLink||{}).wbs||{},pid={};parts.forEach(function(p){pid[p.id]=p;});
+  var noZone=parts.length?ids.filter(function(id){return !pid[link[id]];}):[],gone=ids.filter(function(id){return !by[id];});
+  var tot=0,pt={};ids.forEach(function(id){var v=by[id]?kpiWbsQty(by[id]):0;tot+=v;pt[link[id]]=(pt[link[id]]||0)+v;});
+  var tgt=parts.length?!noZone.length&&parts.every(function(p){return Math.abs((pt[p.id]||0)-(Number(p.target)||0))<0.5;}):Math.abs(tot-(Number(kpi.totalTarget)||0))<0.5;
+  var m3=/^m\s*(3|³)$|^cu/i.test(String(kpi.unit||"").trim());
+  function takeTarget(){
+    if(!parts.length){onSave(Object.assign({},kpi,{totalTarget:Math.round(tot*100)/100}));return;}
+    onSave(kpiResync(kpi,parts.map(function(p){return Object.assign({},p,{target:Math.round((pt[p.id]||0)*100)/100});})));
+  }
+  function open(){setQ("");setSel(Object.assign({},link));}
+  function guess(w){var z=String(w.zone||"").trim().toLowerCase(),p=z&&parts.find(function(x){return String(x.name||"").trim().toLowerCase()===z;});return p?p.id:"";}
+  var ql=q.trim().toLowerCase(),list=sel?(conWbs||[]).filter(function(w){return !ql||(conWbsLabel(w)+" "+(w.zone||"")).toLowerCase().indexOf(ql)>=0;})
+    .sort(function(a,b){return conWbsLabel(a).localeCompare(conWbsLabel(b),undefined,{numeric:true});}):[];
+  return <div className="sched-noprint" style={{border:"1px solid #e8e6df",borderRadius:8,marginBottom:12,background:ids.length?"#f3f7fd":"#fff",padding:"7px 12px",fontSize:12}}>
+    <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"center"}}>
+      <b>Concrete pours</b>
+      {ids.length?<span>quantities read from the pours of {ids.length} WBS{kpi._con&&kpi._con.last?" · register up to "+fmtDate(kpi._con.last):" · no pour recorded yet"}</span>
+        :<span style={{color:"var(--ink-3)"}}>quantities typed by hand below</span>}
+      <button className="btn btn-sm" onClick={open}>{ids.length?"Change the WBS":"🔗 Take the quantities from the pours"}</button>
+      {ids.length>0&&!tgt&&tot>0&&!noZone.length&&<button className="btn btn-sm" title="Drawings quantity of each WBS, else its budget" onClick={takeTarget}>Target = quantity of these WBS ({kpiFmt(tot)} m³)</button>}
+      {ids.length>0&&<button className="btn btn-sm" onClick={function(){if(safeConfirm("Stop reading the pours? The quantities typed by hand before the link come back."))onSave(Object.assign({},kpi,{conLink:null}));}}>Unlink</button>}
+    </div>
+    {ids.length>0&&!m3&&<div style={{color:"var(--amber)",marginTop:4}}>⚠ The unit of this KPI is “{kpi.unit||"empty"}”, the pours are in m³.</div>}
+    {noZone.length>0&&<div style={{color:"var(--red)",marginTop:4}}>⚠ {noZone.length} WBS without a zone of this KPI: their pours are not counted. Open “Change the WBS” to choose it.</div>}
+    {gone.length>0&&<div style={{color:"var(--amber)",marginTop:4}}>⚠ {gone.length} linked WBS no longer exist{gone.length>1?"":"s"} in Concrete (deleted or merged).</div>}
+    {sel&&<InvModal title={"Pours of “"+(kpi.name||"KPI")+"”"} onClose={function(){setSel(null);}} footer={<>
+        <span style={{marginRight:"auto",fontSize:12}}>{Object.keys(sel).length} WBS · {kpiFmt(Object.keys(sel).reduce(function(s,id){return s+(by[id]?kpiWbsQty(by[id]):0);},0))} m³</span>
+        <button className="btn" onClick={function(){setSel(null);}}>Cancel</button>
+        <button className="btn btn-pri" disabled={!Object.keys(sel).length} onClick={function(){var o={};Object.keys(sel).forEach(function(id){if(by[id])o[id]=sel[id];});onSave(Object.assign({},kpi,{conLink:{wbs:o}}));setSel(null);}}>Save</button></>}>
+      <input type="text" autoFocus placeholder="Search code, name, zone…" value={q} onChange={function(e){setQ(e.target.value);}} style={{marginBottom:8}}/>
+      <div style={{maxHeight:"50vh",overflow:"auto"}}><table className="tbl" style={{fontSize:12}}>
+        <thead><tr><th style={{width:30}}><input type="checkbox" title="All the lines shown" checked={list.length>0&&list.every(function(w){return sel[w.id]!==undefined;})} onChange={function(e){var o=Object.assign({},sel);list.forEach(function(w){if(!e.target.checked)delete o[w.id];else if(o[w.id]===undefined)o[w.id]=guess(w);});setSel(o);}}/></th><th>WBS</th><th>Zone</th><th style={{textAlign:"right"}}>m³</th>{parts.length>0&&<th>Zone of the KPI</th>}</tr></thead>
+        <tbody>{list.map(function(w){var on=sel[w.id]!==undefined;
+          function set(v){var o=Object.assign({},sel);if(v===null)delete o[w.id];else o[w.id]=v;setSel(o);}
+          return <tr key={w.id}><td><input type="checkbox" checked={on} onChange={function(){set(on?null:guess(w));}}/></td><td>{conWbsLabel(w)}</td><td>{w.zone}</td><td style={{textAlign:"right"}}>{kpiFmt(kpiWbsQty(w))}</td>
+            {parts.length>0&&<td>{on&&<select value={pid[sel[w.id]]?sel[w.id]:""} onChange={function(e){set(e.target.value);}} style={{fontSize:12,padding:"2px 6px",borderColor:pid[sel[w.id]]?undefined:"var(--red)"}}><option value="">— choose —</option>{parts.map(function(p){return <option key={p.id} value={p.id}>{p.name}</option>;})}</select>}</td>}</tr>;})}</tbody>
+      </table></div>
+    </InvModal>}
   </div>;
 }

@@ -24,13 +24,15 @@
 var INV_VERSION="2026-10-12-a";
 var INV_UNITS=["pcs","m","m²","m³","kg","t","l","bag","roll","box","set","sheet","pallet"];
 var INV_DAYS_PER_MONTH=30.4375;
+var INV_EST_DAYS=90,INV_EST_MIN=14;   // pace estimated from the issues: last 90 days, needs at least 14 days of issues
+var INV_SOON_DAYS=14;
 var INV_UNTRACED_WARN_PCT=10;   // untraced above this % of the real consumption deserves a look
 console.log("Inventory module",INV_VERSION);
 
-function newInvItem(o){return Object.assign({id:uuid(),code:"",name:"",unit:"pcs",category:"",critical:true,minStock:0,note:"",archived:false},o||{});}
+function newInvItem(o){return Object.assign({id:uuid(),code:"",name:"",unit:"pcs",category:"",critical:true,minStock:0,leadDays:0,note:"",archived:false},o||{});}
 function newInvLine(o){return Object.assign({id:uuid(),itemId:"",qty:0},o||{});}
 function _invStamp(){return{createdAt:new Date().toISOString(),createdBy:window._currentUser?window._currentUser.name:""};}
-function newInvPo(o){return Object.assign({id:uuid(),no:"",date:today(),supplier:"",lines:[],link:"",note:"",closed:false},_invStamp(),o||{});}
+function newInvPo(o){return Object.assign({id:uuid(),no:"",date:today(),supplier:"",expected:"",lines:[],link:"",note:"",closed:false},_invStamp(),o||{});}
 function newInvDocket(o){return Object.assign({id:uuid(),no:"",date:today(),supplier:"",poId:"",lines:[],link:"",note:""},_invStamp(),o||{});}
 // kind: "issue" (leaves the store) | "return" (comes back to the store)
 function newInvIssue(o){return Object.assign({id:uuid(),ref:"",date:today(),kind:"issue",zone:"",location:"",use:"",issuedTo:"",lines:[],note:""},_invStamp(),o||{});}
@@ -130,8 +132,158 @@ function invItemFigures(item,ix,counts){
     cover:avg&&avg>0?book/avg:null,
     low:_invNum(item.minStock)>0&&book<_invNum(item.minStock),
     ordered:ordered,deliveredAll:deliveredAll,issuedAll:issuedAll,
-    outstanding:outstanding
+    outstanding:outstanding,perPo:Object.keys(perPo).map(function(k){return perPo[k];})
   };
+}
+
+// ---- When does it run out, and by when must it be ordered? ----
+// Pace: the counts when there is one counted period (real consumption), else ESTIMATED from the
+// issue slips of the last INV_EST_DAYS days (src "issues": material leaving without a slip is
+// not in it). Expected deliveries: each open PO at its expected date, else PO date + lead time
+// of the item. A PO whose date is past is NOT relied upon (late), nor one without any date.
+// Order before = the day the stock (with those deliveries) reaches the minimum − the lead time.
+function invForecast(item,f,ix){
+  var t=today(),m=ix[item.id]||{po:[],del:[],out:[]},lead=_invNum(item.leadDays),min=_invNum(item.minStock);
+  var first="";m.out.forEach(function(x){if(x.date&&x.date<=t&&x.qty>0&&(!first||x.date<first))first=x.date;});
+  var from=first&&first<addCalDays(t,-INV_EST_DAYS)?addCalDays(t,-INV_EST_DAYS):first,est=null,why="no issue slip";
+  if(from){
+    var n=invDays(from,t),q=_invSumBetween(m.out,addCalDays(from,-1),t);
+    if(n<INV_EST_MIN)why="issues only since "+fmtDate(first)+": "+INV_EST_MIN+" days needed";
+    else if(!(q>0))why="nothing issued in the last "+INV_EST_DAYS+" days";
+    else est=q/n*INV_DAYS_PER_MONTH;
+  }
+  var rate=f.avg>0?f.avg:est,src=f.avg>0?"count":est?"issues":"";
+  var arr=[];
+  f.perPo.forEach(function(e){
+    var rem=e.po.closed?0:e.o-e.r;if(!(rem>1e-9))return;
+    var own=isValidDate(e.po.expected)?e.po.expected:"",d=own||(lead>0&&isValidDate(e.po.date)?addCalDays(e.po.date,lead):"");
+    arr.push({po:e.po,qty:rem,date:d,assumed:!own&&!!d,late:!!d&&d<t});
+  });
+  arr.sort(function(a,b){return(a.date||"9999")<(b.date||"9999")?-1:1;});
+  var o={rate:rate,src:src,why:why,lead:lead,arr:arr,late:arr.filter(function(a){return a.late;}),undated:arr.filter(function(a){return !a.date;}),
+    cover:rate?f.book/rate:null,runOut:"",gap:null,orderBy:"",state:""};
+  if(!rate)return o;
+  var day=rate/INV_DAYS_PER_MONTH,stock=Math.max(0,f.book),cur=t,far=3650;
+  arr.forEach(function(a){
+    if(!a.date||a.late)return;
+    var zero=addCalDays(cur,Math.min(far,Math.floor(stock/day+1e-9)));
+    if(a.date>zero){if(!o.runOut){o.runOut=zero;o.gap={from:zero,to:a.date,days:invDays(zero,a.date),po:a.po};}stock=a.qty;}
+    else stock=stock-day*invDays(cur,a.date)+a.qty;
+    cur=a.date;
+  });
+  if(!o.runOut)o.runOut=addCalDays(cur,Math.min(far,Math.floor(stock/day+1e-9)));
+  if(lead>0)o.orderBy=addCalDays(stock>min?addCalDays(cur,Math.min(far,Math.floor((stock-min)/day+1e-9))):cur,-lead);
+  o.state=f.book<=0?"out":o.gap?"gap":o.orderBy&&o.orderBy<=t?"order":o.orderBy?(o.orderBy<=addCalDays(t,INV_SOON_DAYS)?"soon":"ok"):o.runOut<=addCalDays(t,30)?"soon":"ok";
+  return o;
+}
+var INV_FC={out:["Out of stock","#b3302a"],gap:["Runs out before the delivery","#b3302a"],order:["Order now","#b3302a"],soon:["Order soon","#b35c00"],ok:["OK","#1e6b3a"]};
+function invFcAct(c){return c.state==="out"||c.state==="gap"||c.state==="order"||c.state==="soon"||c.late.length>0;}
+function invFcRank(c){return c.state==="out"?"0":c.state==="gap"||c.state==="order"?"1"+(c.state==="gap"?c.runOut:c.orderBy):c.late.length?"2"+c.late[0].date:c.state==="soon"?"3"+(c.orderBy||c.runOut):"4"+(c.orderBy||c.runOut||"9999");}
+// One sentence for the action, the detail window and the tooltips.
+function invFcText(item,f){
+  var c=f.fc,u=item.unit;
+  if(!c.rate)return"No forecast: "+c.why+".";
+  return"Pace "+invFmt(c.rate,1)+" "+u+"/month ("+(c.src==="count"?"stock counts":"estimated from the issues")+"). "
+    +(c.state==="out"?"Out of stock today. ":"Runs out on "+fmtDate(c.runOut)+". ")
+    +(c.gap?"Next delivery "+(c.gap.po.no?"(PO "+c.gap.po.no+") ":"")+"on "+fmtDate(c.gap.to)+": "+c.gap.days+" days without stock. ":"")
+    +(c.orderBy?"Order before "+fmtDate(c.orderBy)+" (lead time "+c.lead+" d"+(_invNum(item.minStock)?", minimum stock kept":"")+").":"Lead time not entered: no order date.")
+    +(c.late.length?" Late, not counted on: "+c.late.map(function(a){return(a.po.no?"PO "+a.po.no:"PO")+" due "+fmtDate(a.date)+(a.assumed?" (PO date + lead time)":"")+", "+invFmt(a.qty)+" "+u;}).join("; ")+".":"")
+    +(c.undated.length?" No expected date on "+c.undated.length+" PO, not counted on.":"");
+}
+
+// ---- Purchases of the Packages ⇄ stock POs ----
+// A PO made from a Package purchase keeps {tenderId, purchaseId}. Its number, date, supplier and
+// expected date are then READ from the purchase (typed once, in the Package); the copy stored on
+// the PO is only used if the purchase disappears.
+function invFindPurchase(tenders,link){
+  if(!link||!link.purchaseId)return null;
+  var td=(tenders||[]).find(function(t){return t.id===link.tenderId;}),i=td?(td.purchases||[]).findIndex(function(p){return p.id===link.purchaseId;}):-1;
+  return i<0?null:{td:td,p:td.purchases[i],i:i};
+}
+function invPurchaseFields(x){
+  var o={};if(x.p.poNumber)o.no=String(x.p.poNumber).trim();if(isValidDate(x.p.poDate))o.date=x.p.poDate;
+  var s=purchaseSupplier(x.p);if(s)o.supplier=s;
+  o.expected=isValidDate(x.p.deliveryTarget)?x.p.deliveryTarget:"";return o;
+}
+function invLivePos(pos,tenders){
+  return(pos||[]).map(function(p){
+    if(!p.purchase)return p;
+    var x=invFindPurchase(tenders,p.purchase);
+    return x?Object.assign({},p,invPurchaseFields(x),{_pur:x,_raw:p}):Object.assign({},p,{_gone:true,_raw:p});
+  });
+}
+// Before writing: the live fields never travel; an untouched PO goes back exactly as stored.
+function invStorePos(list,live){
+  return list.map(function(p){
+    if(live.indexOf(p)>=0)return p._raw||p;
+    var o=Object.assign({},p);delete o._pur;delete o._gone;delete o._raw;return o;
+  });
+}
+function invPurchaseLabel(x){return(x.td.title||"Package")+" · "+purchaseName(x.p,x.i);}
+// Due date of a PO: its expected date, else PO date + the longest lead time of its items.
+function invPoDue(p,items){
+  if(isValidDate(p.expected))return p.expected;
+  var ld=(p.lines||[]).reduce(function(m,l){var it=(items||[]).find(function(x){return x.id===l.itemId;});return Math.max(m,it?_invNum(it.leadDays):0);},0);
+  return ld&&isValidDate(p.date)?addCalDays(p.date,ld):"";
+}
+function invPoIsLate(p,st,items){var d=invPoDue(p,items);return !p.closed&&!!d&&d<today()&&st.lines.some(function(l){return l.remaining>0;});}
+
+// In the Package sheet, under "Order and delivery" of a purchase: what it brings into the store.
+// Data and rights come from window._ppInv (set by App at each render).
+function PurchaseStock({td,p,i,onDelivered}){
+  const [open,setOpen]=useState(false);
+  var S=window._ppInv;if(!S)return null;
+  var mine=(S.pos||[]).filter(function(x){return x.purchase&&x.purchase.purchaseId===p.id;}),edit=S.canEdit&&!isReadOnly();
+  if(!mine.length&&!edit)return null;
+  var byId={};(S.items||[]).forEach(function(it){byId[it.id]=it;});
+  var sts=mine.map(function(x){return invPoStatus(x,S.dockets);}),done=sts.length>0&&sts.every(function(s){return s.state==="delivered";}),last="";
+  (S.dockets||[]).forEach(function(d){if(mine.some(function(x){return x.id===d.poId;})&&d.date>last)last=d.date;});
+  return <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center",marginTop:8,paddingTop:8,borderTop:"1px dashed var(--rule,#ddd9cf)",fontSize:11.5}}>
+    <span style={{fontSize:10,color:"#888",fontWeight:600,textTransform:"uppercase",letterSpacing:".05em"}}>Inventory</span>
+    {!mine.length&&<span style={{color:"#6f6b62"}}>not in the stock yet</span>}
+    {sts.map(function(s,k){return <span key={mine[k].id}>{s.lines.map(function(l){var it=byId[l.itemId];return <span key={l.itemId} style={{marginRight:10}}>{invItemLabel(it)}: <b style={{color:l.remaining<=0?"#1e6b3a":undefined}}>{invFmt(l.received)}</b> / {invFmt(l.ordered)} {it?it.unit:""} received</span>;})}</span>;})}
+    {edit&&!mine.length&&<button type="button" className="btn btn-sm" onClick={function(){setOpen(true);}} title="Creates the purchase order in Inventory: number, date, supplier and delivery target stay those of this purchase">＋ Follow in Inventory</button>}
+    {done&&last&&!p.deliveryDone&&!isReadOnly()&&<button type="button" className="btn btn-sm" onClick={function(){onDelivered(last);}}>✓ Everything received — set Delivered {fmtDate(last)}</button>}
+    {p.deliveryDone&&mine.length>0&&!done&&<span style={{color:"#b35c00"}}>Marked delivered here, but the dockets in Inventory are not complete.</span>}
+    {open&&<PurchaseStockModal td={td} p={p} i={i} S={S} onClose={function(){setOpen(false);}}/>}
+  </div>;
+}
+function PurchaseStockModal({td,p,i,S,onClose}){
+  var mats=(td.materials||[]).filter(function(m){return(p.materialIds||[]).indexOf(m.id)>=0&&String(m.name||"").trim();});
+  var key=function(s){return String(s||"").trim().toLowerCase();};
+  const [news,setNews]=useState([]);
+  const [lines,setLines]=useState(function(){
+    var l=mats.map(function(m){var it=(S.items||[]).find(function(x){return !x.archived&&key(x.name)===key(m.name);});return it?newInvLine({itemId:it.id}):null;}).filter(Boolean);
+    return l.length?l:[newInvLine()];
+  });
+  const [exId,setExId]=useState("");
+  var items=(S.items||[]).concat(news);
+  var free=(S.pos||[]).filter(function(x){return !x.purchase;}).sort(function(a,b){return a.date<b.date?1:-1;});
+  function addMat(m){
+    var it=newInvItem({name:String(m.name).trim(),leadDays:parseLeadDays(m.leadTime)});setNews(news.concat([it]));
+    setLines(lines.filter(function(l){return l.itemId;}).concat([newInvLine({itemId:it.id})]));
+  }
+  function save(){
+    if(blockIfReadOnly())return;
+    var link={tenderId:td.id,purchaseId:p.id},live=invPurchaseFields({td:td,p:p,i:i});
+    if(exId){S.savePos(S.pos.map(function(x){return x.id===exId?Object.assign({},x,live,{purchase:link}):x;}));onClose();return;}
+    var used=news.filter(function(n){return lines.some(function(l){return l.itemId===n.id;});});
+    if(used.length)S.saveItems((S.items||[]).concat(used));
+    S.savePos([newInvPo(Object.assign({},live,{purchase:link,lines:invCleanLines(lines)}))].concat(S.pos||[]));onClose();
+  }
+  return <InvModal title={"📦 Follow in Inventory — "+purchaseName(p,i)} onClose={onClose} footer={<>
+      <button className="btn" onClick={onClose}>Cancel</button>
+      <button className="btn btn-pri" disabled={!exId&&!invLinesValid(lines)} onClick={save}>{exId?"Link this PO":"✓ Create the PO"}</button></>}>
+    <div style={{fontSize:12,color:"#555",marginBottom:10}}>PO n° <b>{p.poNumber||"—"}</b> · date <b>{p.poDate?fmtDate(p.poDate):"—"}</b> · supplier <b>{purchaseSupplier(p)||"—"}</b> · expected <b>{p.deliveryTarget?fmtDate(p.deliveryTarget):"—"}</b>. These stay in the Package and follow it; here, only the items and quantities.</div>
+    {!exId&&<InvLinesEditor lines={lines} items={items} onChange={setLines}/>}
+    {!exId&&<div style={{display:"flex",gap:6,flexWrap:"wrap",alignItems:"center",marginTop:8,fontSize:12}}>
+      {mats.filter(function(m){return !items.some(function(x){return key(x.name)===key(m.name);});}).map(function(m){return <button key={m.id} type="button" className="btn btn-sm" onClick={function(){addMat(m);}}>＋ New item “{m.name}”</button>;})}
+      {news.map(function(n){return <label key={n.id} style={{fontSize:12,textTransform:"none",letterSpacing:"normal"}}>unit of “{n.name}” <input type="text" list="inv-units2" value={n.unit} style={{width:70}} onChange={function(e){var v=e.target.value;setNews(news.map(function(x){return x.id===n.id?Object.assign({},x,{unit:v}):x;}));}}/></label>;})}
+      <datalist id="inv-units2">{INV_UNITS.map(function(x){return <option key={x} value={x}/>;})}</datalist></div>}
+    {free.length>0&&<div className="fg" style={{marginTop:12}}><label>…or link a PO already entered in Inventory</label>
+      <select value={exId} onChange={function(e){setExId(e.target.value);}}><option value="">— none: create it from the lines above —</option>
+        {free.map(function(x){return <option key={x.id} value={x.id}>{(x.no||"no number")+" · "+fmtDate(x.date)+(x.supplier?" · "+x.supplier:"")}</option>;})}</select></div>}
+  </InvModal>;
 }
 
 // What each PO line has received: dockets that name the PO, per item.
@@ -175,7 +327,7 @@ function invFmtMonth(k){
   return["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][Number(p[1])-1]+" "+p[0].slice(2);
 }
 
-// Items pasted from Excel: code · name · unit · category · min stock · critical (Y/N)
+// Items pasted from Excel: code · name · unit · category · min stock · critical (Y/N) · lead time (days or "6 weeks")
 function invParseItemsPaste(text,existing){
   var known={};(existing||[]).forEach(function(it){known[(it.code||it.name).trim().toUpperCase()]=true;});
   var out=[],skipped=[];
@@ -188,7 +340,7 @@ function invParseItemsPaste(text,existing){
     if(known[k]){skipped.push(c[0]||c[1]);return;}
     known[k]=true;
     out.push(newInvItem({code:c[0],name:c[1]||c[0],unit:c[2]||"pcs",category:c[3]||"",minStock:typeof _stParseNum==="function"?_stParseNum(c[4]):_invNum(c[4]),
-      critical:c[5]?/^(y|yes|o|oui|1|x|critical)$/i.test(c[5]):true}));
+      critical:c[5]?/^(y|yes|o|oui|1|x|critical)$/i.test(c[5]):true,leadDays:parseLeadDays(c[6])}));
   });
   return{items:out,skipped:skipped};
 }
@@ -265,13 +417,14 @@ function InvModal({title,width,onClose,footer,children}){
 }
 
 // ---------------------------------------------------------------- main view
-function InventoryView({items,saveItems,pos,savePos,dockets,saveDockets,issues,saveIssues,counts,saveCounts,zones,contractors,tasks,saveTasks,canEdit,currentUser}){
-  items=items||[];pos=pos||[];dockets=dockets||[];issues=issues||[];counts=counts||[];
+function InventoryView({items,saveItems,pos,savePos,dockets,saveDockets,issues,saveIssues,counts,saveCounts,zones,contractors,tasks,saveTasks,canEdit,currentUser,tenders,pickTenders}){
+  items=items||[];pos=invLivePos(pos,tenders);var saveRaw=savePos;savePos=function(l){saveRaw(invStorePos(l,pos));};dockets=dockets||[];issues=issues||[];counts=counts||[];
   const [tab,setTab]=useState(items.length?"overview":"items");
   const [itemId,setItemId]=useState(null);
   var edit=canEdit&&!window._ppReadOnly;
   var ix=invIndex(pos,dockets,issues);
-  var figs={};items.forEach(function(it){figs[it.id]=invItemFigures(it,ix,counts);});
+  var figs={};items.forEach(function(it){figs[it.id]=invItemFigures(it,ix,counts);figs[it.id].fc=invForecast(it,figs[it.id],ix);});
+  var nAct=items.filter(function(it){return !it.archived&&invFcAct(figs[it.id].fc);}).length;
   var nLow=items.filter(function(it){return !it.archived&&figs[it.id].low;}).length;
   var openItem=itemId?items.find(function(it){return it.id===itemId;}):null;
 
@@ -281,7 +434,7 @@ function InventoryView({items,saveItems,pos,savePos,dockets,saveDockets,issues,s
     return t.id;
   }
   var common={items:items,pos:pos,dockets:dockets,issues:issues,counts:counts,figs:figs,ix:ix,edit:edit,onOpenItem:setItemId};
-  var TABS=[["overview","📊 Overview"+(nLow?" ("+nLow+" low)":"")],["where","📍 Where used"],["pos","🧾 Purchase orders"],["dockets","🚚 Dockets"],["issues","📤 Issues"],["counts","🗓 Stock counts"],["items","📦 Items"]];
+  var TABS=[["overview","📊 Overview"+(nAct?" ("+nAct+" to order / chase)":nLow?" ("+nLow+" low)":"")],["where","📍 Where used"],["pos","🧾 Purchase orders"],["dockets","🚚 Dockets"],["issues","📤 Issues"],["counts","🗓 Stock counts"],["items","📦 Items"]];
   return <div>
     <div className="page-hdr">
       <div>
@@ -295,12 +448,12 @@ function InventoryView({items,saveItems,pos,savePos,dockets,saveDockets,issues,s
     </div>
     {tab==="overview"&&<InvOverview {...common} onGoItems={function(){setTab("items");}}/>}
     {tab==="where"&&<InvWhereUsed {...common} zones={zones}/>}
-    {tab==="pos"&&<InvPos {...common} savePos={savePos}/>}
+    {tab==="pos"&&<InvPos {...common} savePos={savePos} tenders={pickTenders||tenders}/>}
     {tab==="dockets"&&<InvDockets {...common} saveDockets={saveDockets}/>}
     {tab==="issues"&&<InvIssues {...common} saveIssues={saveIssues} zones={zones} contractors={contractors}/>}
     {tab==="counts"&&<InvCounts {...common} saveCounts={saveCounts}/>}
     {tab==="items"&&<InvItems {...common} saveItems={saveItems}/>}
-    {openItem&&<InvItemDetail item={openItem} f={figs[openItem.id]} ix={ix} issues={issues} pos={pos} edit={edit} raiseAction={raiseAction}
+    {openItem&&<InvItemDetail item={openItem} f={figs[openItem.id]} ix={ix} issues={issues} pos={pos} edit={edit} raiseAction={raiseAction} actionOpen={!!openItem.actionRef&&(tasks||[]).some(function(t){return t.id===openItem.actionRef&&t.status!=="done";})}
       saveItems={saveItems} items={items} onClose={function(){setItemId(null);}}/>}
   </div>;
 }
@@ -311,6 +464,7 @@ function InvOverview({items,counts,figs,onOpenItem,onGoItems,issues}){
   const [crit,setCrit]=useState(false);
   const [cat,setCat]=useState("");
   const [lowOnly,setLowOnly]=useState(false);
+  const [act,setAct]=useState(false);
   if(!items.length)return <div className="empty"><div className="empty-ico">📦</div><div className="empty-txt">No item in the catalogue yet.</div>
     <div style={{marginTop:12}}><button className="btn btn-pri" onClick={onGoItems}>Go to Items</button></div></div>;
   var cats=[...new Set(items.map(function(it){return it.category;}).filter(Boolean))].sort();
@@ -320,8 +474,12 @@ function InvOverview({items,counts,figs,onOpenItem,onGoItems,issues}){
     if(crit&&!it.critical)return false;
     if(cat&&it.category!==cat)return false;
     if(lowOnly&&!figs[it.id].low)return false;
+    if(act&&!invFcAct(figs[it.id].fc))return false;
     return !ql||[it.code,it.name,it.category].join(" ").toLowerCase().indexOf(ql)>=0;
   }));
+  if(act)list.sort(function(a,b){return invFcRank(figs[a.id].fc)<invFcRank(figs[b.id].fc)?-1:1;});
+  var live=items.filter(function(it){return !it.archived;}),noLead=live.filter(function(it){return !_invNum(it.leadDays);}).length;
+  var nAct=live.filter(function(it){return invFcAct(figs[it.id].fc);}).length;
   var lastCount=null;counts.forEach(function(c){if(!lastCount||c.date>lastCount.date)lastCount=c;});
   var R={textAlign:"right"};
   return <div>
@@ -329,6 +487,7 @@ function InvOverview({items,counts,figs,onOpenItem,onGoItems,issues}){
       <input type="text" placeholder="Search code, name, category…" value={q} onChange={function(e){setQ(e.target.value);}} style={{minWidth:220}}/>
       <button className={"fchip"+(crit?" on":"")} onClick={function(){setCrit(!crit);}}>★ Critical only</button>
       <button className={"fchip"+(lowOnly?" on":"")} onClick={function(){setLowOnly(!lowOnly);}}>⚠ Below minimum</button>
+      <button className={"fchip"+(act?" on":"")} title="Out of stock, order date reached or close, or a PO late: most urgent first" onClick={function(){setAct(!act);}}>⏰ To order / chase ({nAct})</button>
       {cats.length>0&&<select value={cat} onChange={function(e){setCat(e.target.value);}}><option value="">All categories</option>{cats.map(function(c){return <option key={c}>{c}</option>;})}</select>}
       <span style={{fontSize:12,color:"#888"}}>{list.length} item{list.length===1?"":"s"} · last count {lastCount?fmtDate(lastCount.date):"none yet"}</span>
       <div style={{flex:1}}/>
@@ -336,15 +495,18 @@ function InvOverview({items,counts,figs,onOpenItem,onGoItems,issues}){
       <button className="btn btn-sm" onClick={function(){invOpenReport(list,figs,issues);}}>Report</button>
     </div>
     <div style={{overflowX:"auto"}}><table className="tbl">
-      <thead><tr><th>Item</th><th>Unit</th><th style={R}>Ordered</th><th style={R}>Delivered</th><th style={R} title="Ordered on a PO and not delivered yet">Still on PO</th><th style={R}>Issued</th>
+      <thead><tr><th>Item</th><th>Unit</th><th title="Day the stock reaches zero, with the deliveries expected on time">Runs out</th><th title="Day the stock reaches the minimum − lead time">Order before</th><th style={R}>Ordered</th><th style={R}>Delivered</th><th style={R} title="Ordered on a PO and not delivered yet">Still on PO</th><th style={R}>Issued</th>
         <th style={R}>Last count</th><th style={R} title="Last count + delivered since − issued since">Book stock</th><th style={R} title="Real consumption, from the counts">Consumed</th>
         <th style={R} title="Real consumption − recorded issues">Not traced</th><th style={R}>Avg / month</th><th style={R}>Cover</th></tr></thead>
       <tbody>{list.map(function(it){
-        var f=figs[it.id];
+        var f=figs[it.id],c=f.fc;
         var utCol=f.untracedPct!==null&&Math.abs(f.untracedPct)>INV_UNTRACED_WARN_PCT?(f.untracedPct<0?"#b3302a":"#ef6c00"):undefined;
         return <tr key={it.id} onClick={function(){onOpenItem(it.id);}} style={{cursor:"pointer"}}>
           <td>{it.critical&&<span title="Critical item" style={{color:"var(--gold-ink)"}}>★ </span>}<b>{it.code}</b> {it.name}{it.category&&<div style={{fontSize:10,color:"#888"}}>{it.category}</div>}</td>
           <td>{it.unit}</td>
+          <td style={{whiteSpace:"nowrap"}} title={invFcText(it,f)}>{!c.rate?<span style={{color:"#999"}}>—</span>:<span style={{fontWeight:700,color:c.state==="out"||c.state==="gap"?"#b3302a":undefined}}>{c.state==="out"?"Out of stock":fmtDate(c.runOut)}{c.gap&&<div style={{fontSize:10}}>PO {fmtDate(c.gap.to)}: {c.gap.days} d without</div>}</span>}
+            {c.late.length>0&&<div style={{fontSize:10,color:"#b3302a",fontWeight:700}}>{c.late.length} PO late</div>}{c.undated.length>0&&<div style={{fontSize:10,color:"#b35c00"}}>{c.undated.length} PO without date</div>}</td>
+          <td style={{whiteSpace:"nowrap"}} title={invFcText(it,f)}>{!c.rate?<span style={{color:"#999"}}>—</span>:c.orderBy?<span style={{fontWeight:700,color:c.orderBy<=today()?"#b3302a":c.orderBy<=addCalDays(today(),INV_SOON_DAYS)?"#b35c00":"#1e6b3a"}}>{c.orderBy<=today()?"Now":fmtDate(c.orderBy)}{c.orderBy<today()&&<div style={{fontSize:10}}>since {fmtDate(c.orderBy)}</div>}</span>:<span style={{fontSize:11,color:"#b35c00"}}>lead time?</span>}</td>
           <td style={R}>{invFmt(f.ordered)}</td>
           <td style={R}>{invFmt(f.deliveredAll)}</td>
           <td style={R}>{f.outstanding?invFmt(f.outstanding):"—"}</td>
@@ -353,17 +515,17 @@ function InvOverview({items,counts,figs,onOpenItem,onGoItems,issues}){
           <td style={Object.assign({fontWeight:700,color:f.book<0?"#b3302a":f.low?"#ef6c00":undefined},R)}>{invFmt(f.book)}{f.low&&<div style={{fontSize:10}}>⚠ min {invFmt(it.minStock)}</div>}</td>
           <td style={R}>{f.periods.length?invFmt(f.consumed):"—"}</td>
           <td style={Object.assign({color:utCol,fontWeight:utCol?700:undefined},R)}>{f.periods.length?invFmt(f.untraced)+(f.untracedPct!==null?" · "+f.untracedPct.toFixed(0)+"%":""):"—"}</td>
-          <td style={Object.assign({fontWeight:700},R)}>{f.avg===null?"—":invFmt(f.avg,1)}</td>
-          <td style={R}>{f.cover===null?"—":invFmt(f.cover,1)+" mo"}</td>
+          <td style={Object.assign({fontWeight:700},R)} title={c.rate?invFcText(it,f):c.why}>{!c.rate?"—":(c.src==="issues"?"≈ ":"")+invFmt(c.rate,1)}{c.src==="issues"&&<div style={{fontSize:10,fontWeight:400,color:"#888"}}>from issues</div>}</td>
+          <td style={R}>{c.cover===null?"—":(c.src==="issues"?"≈ ":"")+invFmt(Math.max(0,c.cover),1)+" mo"}</td>
         </tr>;
       })}</tbody>
     </table></div>
-    <div style={{fontSize:11,color:"#888",marginTop:8}}>Consumed, not traced and the monthly average need at least one stock count after the start of the register. Click an item for its month-by-month history and where it was used.</div>
+    <div style={{fontSize:11,color:"#888",marginTop:8}}>Consumed and not traced need at least one stock count after the start of the register. Until then the monthly average is estimated (≈) from the issue slips of the last {INV_EST_DAYS} days. A late PO, or one without a date, is not counted on.{noLead>0?" "+noLead+" item"+(noLead>1?"s have":" has")+" no lead time (Items tab): no order date for "+(noLead>1?"them":"it")+".":""} Click an item for its month-by-month history and where it was used.</div>
   </div>;
 }
 
 // ---------------------------------------------------------------- item detail
-function InvItemDetail({item,f,ix,issues,pos,edit,raiseAction,saveItems,items,onClose}){
+function InvItemDetail({item,f,ix,issues,pos,edit,raiseAction,actionOpen,saveItems,items,onClose}){
   const [groupBy,setGroupBy]=useState("zone");
   var u=item.unit;
   var m=ix[item.id]||{po:[],del:[],out:[]};
@@ -381,27 +543,29 @@ function InvItemDetail({item,f,ix,issues,pos,edit,raiseAction,saveItems,items,on
   var monthList=Object.keys(months).sort().reverse();
   var poList=(pos||[]).filter(function(p){return(p.lines||[]).some(function(l){return l.itemId===item.id;});});
   var flagged=f.untracedPct!==null&&Math.abs(f.untracedPct)>INV_UNTRACED_WARN_PCT;
-  var R={textAlign:"right"};
+  var R={textAlign:"right"},c=f.fc,act=invFcAct(c);
   function raise(){
-    var id=raiseAction("Inventory: "+invItemLabel(item)+" — "+(f.low?"stock below minimum":"consumption not traced "+f.untracedPct.toFixed(0)+"%")+" — investigate",
-      "Book stock "+invFmt(f.book)+" "+u+", minimum "+invFmt(item.minStock)+" "+u+". Real consumption "+invFmt(f.consumed)+" "+u+", issued "+invFmt(f.issuedCounted)+" "+u+", not traced "+invFmt(f.untraced)+" "+u+". Average "+invFmt(f.avg,1)+" "+u+"/month. Still on PO "+invFmt(f.outstanding)+" "+u+".");
+    var id=raiseAction("Inventory: "+invItemLabel(item)+" — "+(act?(c.state==="out"?"out of stock":c.state==="gap"?"runs out "+fmtDate(c.runOut)+", before the next delivery":c.state==="order"||c.state==="soon"?(c.orderBy?"to order before "+fmtDate(c.orderBy):"runs out "+fmtDate(c.runOut)):"PO late, chase the delivery"):(f.low?"stock below minimum":"consumption not traced "+f.untracedPct.toFixed(0)+"%")+" — investigate"),
+      (act?invFcText(item,f)+"\n":"")+"Book stock "+invFmt(f.book)+" "+u+", minimum "+invFmt(item.minStock)+" "+u+". Real consumption "+invFmt(f.consumed)+" "+u+", issued "+invFmt(f.issuedCounted)+" "+u+", not traced "+invFmt(f.untraced)+" "+u+". Average "+(c.rate?invFmt(c.rate,1):"—")+" "+u+"/month. Still on PO "+invFmt(f.outstanding)+" "+u+".");
     saveItems(items.map(function(it){return it.id===item.id?Object.assign({},it,{actionRef:id}):it;}));
   }
   return <InvModal title={"📦 "+invItemLabel(item)} width={980} onClose={onClose} footer={<button className="btn" onClick={onClose}>Close</button>}>
     <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap",marginBottom:10,fontSize:12,color:"#555"}}>
       {item.critical&&<span className="pill" style={{background:"var(--gold-soft)",color:"var(--gold-ink)"}}>★ critical</span>}
       {item.category&&<span className="pill" style={{background:"#eceae3",color:"#555"}}>{item.category}</span>}
-      <span>unit: <b>{u}</b></span>{_invNum(item.minStock)>0&&<span>· minimum stock <b>{invFmt(item.minStock)}</b></span>}
+      <span>unit: <b>{u}</b></span>{_invNum(item.minStock)>0&&<span>· minimum stock <b>{invFmt(item.minStock)}</b></span>}<span>· lead time <b>{c.lead?c.lead+" days":"not entered"}</b></span>
       <div style={{flex:1}}/>
-      {edit&&(f.low||flagged)&&!item.actionRef&&<button className="btn btn-sm" onClick={raise}>⚑ Raise action</button>}
-      {item.actionRef&&<span className="pill" style={{background:"#fff3e0",color:"#ef6c00"}}>⚑ action raised</span>}
+      {edit&&(f.low||flagged||act)&&!actionOpen&&<button className="btn btn-sm" onClick={raise}>⚑ Raise action</button>}
+      {actionOpen&&<span className="pill" style={{background:"#fff3e0",color:"#ef6c00"}}>⚑ action raised</span>}
     </div>
+    <div style={{fontSize:12.5,padding:"8px 12px",borderRadius:8,marginBottom:12,background:"#fafaf8",borderLeft:"4px solid "+(c.state?INV_FC[c.state][1]:"#bbb")}}>
+      {c.state&&<b style={{color:INV_FC[c.state][1]}}>{INV_FC[c.state][0]}. </b>}{invFcText(item,f)}</div>
     <div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:12}}>
       <InvBig label="Ordered" value={f.ordered} unit={u} sub={f.outstanding?invFmt(f.outstanding)+" still on PO":"nothing outstanding"}/>
       <InvBig label="Delivered" value={f.deliveredAll} unit={u} sub={m.del.length+" docket line"+(m.del.length===1?"":"s")}/>
       <InvBig label="Book stock" value={f.book} unit={u} colour={f.book<0?"#b3302a":f.low?"#ef6c00":null} sub={f.lastCountDate?"count "+fmtDate(f.lastCountDate)+" + in − out":"delivered − issued"}/>
       <InvBig label="Real consumption" value={f.periods.length?f.consumed:null} unit={u} sub={f.periods.length?"over "+invFmt(f.days/INV_DAYS_PER_MONTH,1)+" months":"needs a stock count"}/>
-      <InvBig label="Average / month" value={f.avg} unit={u} sub={f.cover!==null?"stock covers "+invFmt(f.cover,1)+" months":f.lastPerMonth!==null?"last period "+invFmt(f.lastPerMonth,1):null}/>
+      <InvBig label={c.src==="issues"?"Average / month (estimated)":"Average / month"} value={c.rate} unit={u} sub={c.src==="issues"?"from the issues · covers "+invFmt(Math.max(0,c.cover),1)+" months":c.cover!==null?"stock covers "+invFmt(Math.max(0,c.cover),1)+" months":c.why}/>
       <InvBig label="Not traced" value={f.periods.length?f.untraced:null} unit={u} colour={flagged?(f.untraced<0?"#b3302a":"#ef6c00"):null} sub={f.untracedPct!==null?f.untracedPct.toFixed(0)+"% of consumption":"consumed − issued"}/>
     </div>
     {f.untraced<0&&flagged&&<div style={{fontSize:12,color:"#b3302a",marginBottom:10}}>More issued than consumed: an issue slip entered twice, a delivery docket missing, or the stock was over-counted.</div>}
@@ -452,15 +616,22 @@ function InvItemDetail({item,f,ix,issues,pos,edit,raiseAction,saveItems,items,on
 
     {poList.length>0&&<>
       <div className="card-title" style={{fontSize:15}}>Purchase orders</div>
-      <table className="tbl"><thead><tr><th>PO</th><th>Date</th><th>Supplier</th><th style={R}>Ordered</th><th style={R}>Received</th><th style={R}>Remaining</th></tr></thead>
+      <table className="tbl"><thead><tr><th>PO</th><th>Date</th><th>Supplier</th><th>Expected</th><th style={R}>Ordered</th><th style={R}>Received</th><th style={R}>Remaining</th></tr></thead>
         <tbody>{poList.map(function(p){
           var st=invPoStatus(p,m.del.map(function(x){return x.doc;}).filter(function(d,i,a){return a.indexOf(d)===i;}));
           var l=st.lines.find(function(x){return x.itemId===item.id;})||{ordered:0,received:0,remaining:0};
-          return <tr key={p.id}><td><b>{p.no||"—"}</b>{p.closed&&<span className="pill" style={{marginLeft:6,background:"#eceae3",color:"#555"}}>closed</span>}</td><td>{fmtDate(p.date)}</td><td>{p.supplier}</td>
+          return <tr key={p.id}><td><b>{p.no||"—"}</b>{p.closed&&<span className="pill" style={{marginLeft:6,background:"#eceae3",color:"#555"}}>closed</span>}</td><td>{fmtDate(p.date)}</td><td>{p.supplier}</td><td><InvExpected p={p} st={st} due={invPoDue(p,[item])}/></td>
             <td style={R}>{invFmt(l.ordered)}</td><td style={R}>{invFmt(l.received)}</td><td style={Object.assign({fontWeight:700,color:l.remaining<0?"#b3302a":undefined},R)}>{invFmt(l.remaining)}</td></tr>;
         })}</tbody></table>
     </>}
   </InvModal>;
+}
+
+// Expected delivery of a PO: its date, else PO date + lead time (≈), red once past.
+function InvExpected({p,st,due}){
+  if(p.closed||!st.lines.some(function(l){return l.remaining>0;}))return <span style={{color:"#999"}}>{p.expected?fmtDate(p.expected):"—"}</span>;
+  var d=due,late=d&&d<today();
+  return <span style={{whiteSpace:"nowrap",color:!d?"#b35c00":late?"#b3302a":undefined,fontWeight:late?700:400}}>{!d?"no date":(p.expected?"":"≈ ")+fmtDate(d)}{late?" · "+invDays(d,today())+" d late":""}</span>;
 }
 
 // Consumption per month and issued per month, one bar pair per counted period. Plain SVG.
@@ -532,33 +703,35 @@ function InvWhereUsed({items,issues,figs,onOpenItem}){
 }
 
 // ---------------------------------------------------------------- purchase orders
-function InvPos({items,pos,savePos,dockets,edit}){
+function InvPos({items,pos,savePos,dockets,edit,tenders}){
   const [q,setQ]=useState("");
   const [editing,setEditing]=useState(null);
   const [stateF,setStateF]=useState("");
   var byId={};items.forEach(function(it){byId[it.id]=it;});
   var ql=q.trim().toLowerCase();
   var list=pos.map(function(p){return{p:p,st:invPoStatus(p,dockets)};}).filter(function(x){
-    if(stateF&&x.st.state!==stateF)return false;
+    if(stateF==="late"?!invPoIsLate(x.p,x.st,items):stateF&&x.st.state!==stateF)return false;
     if(!ql)return true;
-    return[x.p.no,x.p.supplier,x.p.note].concat((x.p.lines||[]).map(function(l){return invItemLabel(byId[l.itemId]);})).join(" ").toLowerCase().indexOf(ql)>=0;
+    return[x.p.no,x.p.supplier,x.p.note,x.p._pur?invPurchaseLabel(x.p._pur):""].concat((x.p.lines||[]).map(function(l){return invItemLabel(byId[l.itemId]);})).join(" ").toLowerCase().indexOf(ql)>=0;
   }).sort(function(a,b){return a.p.date<b.p.date?1:a.p.date>b.p.date?-1:0;});
   return <div>
     <div className="filter-bar">
       <input type="text" placeholder="Search PO, supplier, item…" value={q} onChange={function(e){setQ(e.target.value);}} style={{minWidth:220}}/>
       <button className={"fchip"+(stateF===""?" on":"")} onClick={function(){setStateF("");}}>All</button>
       {Object.keys(INV_PO_STATES).map(function(k){return <button key={k} className={"fchip"+(stateF===k?" on":"")} onClick={function(){setStateF(stateF===k?"":k);}}>{INV_PO_STATES[k].label}</button>;})}
+      <button className={"fchip"+(stateF==="late"?" on":"")} onClick={function(){setStateF(stateF==="late"?"":"late");}}>🚚 late ({pos.filter(function(p){return invPoIsLate(p,invPoStatus(p,dockets),items);}).length})</button>
       <span style={{fontSize:12,color:"#888"}}>{list.length} PO{list.length===1?"":"s"}</span>
       <div style={{flex:1}}/>
       {edit&&<button className="btn btn-pri btn-sm" disabled={!items.length} onClick={function(){setEditing(newInvPo({lines:[newInvLine()]}));}}>+ New PO</button>}
     </div>
     {!list.length?<div className="empty"><div className="empty-ico">🧾</div><div className="empty-txt">No purchase order{q||stateF?" matches":" yet"}.</div></div>:
     <div style={{overflowX:"auto"}}><table className="tbl">
-      <thead><tr><th>PO no.</th><th>Date</th><th>Supplier</th><th>Items ordered</th><th>Delivered</th><th>Status</th><th/></tr></thead>
+      <thead><tr><th>PO no.</th><th>Date</th><th>Supplier</th><th>Expected</th><th>Items ordered</th><th>Delivered</th><th>Status</th><th/></tr></thead>
       <tbody>{list.map(function(x){
         var p=x.p,st=x.st,S=INV_PO_STATES[st.state];
         return <tr key={p.id} onClick={function(){setEditing(p);}} style={{cursor:"pointer"}}>
-          <td><b>{p.no||"—"}</b></td><td>{fmtDate(p.date)}</td><td>{p.supplier}</td>
+          <td><b>{p.no||"—"}</b>{p._pur&&<div style={{fontSize:10,color:"#0f5299"}} title="Number, date, supplier and expected date come from this Package purchase">🔗 {invPurchaseLabel(p._pur)}</div>}</td><td>{fmtDate(p.date)}</td><td>{p.supplier}</td>
+          <td>{edit&&!p._pur&&!p.closed&&st.state!=="delivered"?<span onClick={function(e){e.stopPropagation();}}><DraftDateInput value={p.expected||""} onCommit={function(v){_invUpsert(pos,savePos,Object.assign({},p,{expected:v}));}} style={{fontSize:11,padding:"2px 4px"}}/>{!p.expected&&invPoDue(p,items)&&<div style={{fontSize:10,color:"#888"}}>≈ {fmtDate(invPoDue(p,items))} (lead time)</div>}{invPoIsLate(p,st,items)&&<div style={{fontSize:10,color:"#b3302a",fontWeight:700}}>{invDays(invPoDue(p,items),today())} d late</div>}</span>:<InvExpected p={p} st={st} due={invPoDue(p,items)}/>}</td>
           <td style={{fontSize:11}}>{st.lines.map(function(l){var it=byId[l.itemId];return <div key={l.itemId}>{invItemLabel(it)}: <b>{invFmt(l.received)}</b> / {invFmt(l.ordered)} {it?it.unit:""}{l.remaining<0&&<span style={{color:"#b3302a"}}> (over-delivered)</span>}</div>;})}</td>
           <td style={{minWidth:90}}><div style={{background:"#f2f0eb",borderRadius:4,height:8}}><div style={{width:Math.min(100,st.pct)+"%",background:"#1e6b3a",height:8,borderRadius:4}}/></div><span style={{fontSize:10,color:"#888"}}>{st.pct.toFixed(0)}%</span></td>
           <td><span className="pill" style={{background:S.bg,color:S.fg}}>{S.label}</span></td>
@@ -566,7 +739,7 @@ function InvPos({items,pos,savePos,dockets,edit}){
         </tr>;
       })}</tbody>
     </table></div>}
-    {editing&&<InvPoEditor po={editing} items={items} dockets={dockets} pos={pos} edit={edit}
+    {editing&&<InvPoEditor po={editing} items={items} dockets={dockets} pos={pos} edit={edit} tenders={tenders}
       onSave={function(d){_invUpsert(pos,savePos,d);setEditing(null);}}
       onDelete={pos.some(function(x){return x.id===editing.id;})&&edit&&invCanDelete()?function(d){
         var used=dockets.filter(function(k){return k.poId===d.id;}).length;
@@ -576,8 +749,17 @@ function InvPos({items,pos,savePos,dockets,edit}){
       onClose={function(){setEditing(null);}}/>}
   </div>;
 }
-function InvPoEditor({po,items,dockets,pos,edit,onSave,onDelete,onClose}){
+function InvPoEditor({po,items,dockets,pos,edit,tenders,onSave,onDelete,onClose}){
   const [d,setD]=useState(po);
+  var purs=[],taken={};pos.forEach(function(p){if(p.purchase&&p.id!==po.id)taken[p.purchase.purchaseId]=1;});
+  (tenders||[]).forEach(function(t){(t.purchases||[]).forEach(function(p,i){if(!taken[p.id])purs.push({td:t,p:p,i:i});});});
+  purs.sort(function(a,b){return invPurchaseLabel(a).localeCompare(invPurchaseLabel(b));});
+  function link(id){
+    var x=purs.find(function(q){return q.p.id===id;});
+    if(x)set(Object.assign(invPurchaseFields(x),{purchase:{tenderId:x.td.id,purchaseId:x.p.id},_pur:x,_gone:false}));
+    else set({purchase:null,_pur:null,_gone:false});
+  }
+  var pk=!!d._pur,F=d._pur?invPurchaseFields(d._pur):{};   // fields filled in the Package are read-only here
   function set(patch){setD(Object.assign({},d,patch));}
   var ro=!edit;
   var st=invPoStatus(d,dockets);
@@ -587,15 +769,23 @@ function InvPoEditor({po,items,dockets,pos,edit,onSave,onDelete,onClose}){
   return <InvModal title="🧾 Purchase order" onClose={onClose} footer={<>
       {onDelete&&<button className="btn btn-danger" onClick={function(){onDelete(d);}} style={{marginRight:"auto"}}>Delete</button>}
       <button className="btn" onClick={onClose}>{ro?"Close":"Cancel"}</button>
-      {!ro&&<button className="btn btn-pri" disabled={!d.no.trim()||!d.date||!invLinesValid(d.lines)||invLinkBad(d.link)} onClick={function(){onSave(Object.assign({},d,{no:d.no.trim(),lines:invCleanLines(d.lines)}));}}>✓ Save</button>}
+      {!ro&&<button className="btn btn-pri" disabled={(!String(d.no||"").trim()&&!pk)||!d.date||!invLinesValid(d.lines)||invLinkBad(d.link)} onClick={function(){onSave(Object.assign({},d,{no:String(d.no||"").trim(),lines:invCleanLines(d.lines)}));}}>✓ Save</button>}
     </>}>
     <div className="frow">
-      <div className="fg"><label>PO number</label><input type="text" disabled={ro} value={d.no} onChange={function(e){set({no:e.target.value});}} autoFocus/>
+      <div className="fg"><label>PO number</label><input type="text" disabled={ro||!!F.no} value={d.no} onChange={function(e){set({no:e.target.value});}} autoFocus/>
         {dupNo&&<span style={{fontSize:11,color:"#ef6c00"}}>Another PO already has this number.</span>}</div>
-      <div className="fg"><label>Date</label><input type="date" disabled={ro} value={d.date} onChange={function(e){set({date:e.target.value});}}/></div>
-      <div className="fg"><label>Supplier</label><input type="text" list="inv-suppliers" disabled={ro} value={d.supplier} onChange={function(e){set({supplier:e.target.value});}}/>
+      <div className="fg"><label>Date</label><input type="date" disabled={ro||!!F.date} value={d.date} onChange={function(e){set({date:e.target.value});}}/></div>
+      <div className="fg"><label>Expected delivery</label><input type="date" disabled={ro||pk} value={d.expected||""} onChange={function(e){set({expected:e.target.value});}}/></div>
+      <div className="fg"><label>Supplier</label><input type="text" list="inv-suppliers" disabled={ro||!!F.supplier} value={d.supplier} onChange={function(e){set({supplier:e.target.value});}}/>
         <datalist id="inv-suppliers">{suppliers.map(function(s){return <option key={s} value={s}/>;})}</datalist></div>
     </div>
+    {(purs.length>0||d.purchase)&&<div className="fg"><label>Package purchase</label>
+      <select disabled={ro} value={d.purchase?d.purchase.purchaseId:""} onChange={function(e){link(e.target.value);}}>
+        <option value="">— not linked —</option>
+        {d.purchase&&!purs.some(function(x){return x.p.id===d.purchase.purchaseId;})&&<option value={d.purchase.purchaseId}>{d._pur?invPurchaseLabel(d._pur):"(purchase deleted)"}</option>}
+        {purs.map(function(x){return <option key={x.p.id} value={x.p.id}>{invPurchaseLabel(x)}</option>;})}</select>
+      {pk&&<span style={{fontSize:11,color:"#888"}}>What is filled in the Package (number, date, supplier, delivery target) is changed there, not here.{d._pur.p.deliveryDone&&st.state!=="delivered"?" The Package says delivered on "+fmtDate(d._pur.p.deliveryDone)+": enter the docket.":""}</span>}
+      {d._gone&&<span style={{fontSize:11,color:"#b35c00"}}>The purchase no longer exists in the Package: last values kept.</span>}</div>}
     <InvLinesEditor lines={d.lines||[]} items={items} ro={ro} onChange={function(ls){set({lines:ls});}}
       hint={function(l){var s=byItem[l.itemId];return s&&s.received?"received "+invFmt(s.received):"";}}/>
     <label style={{display:"flex",gap:6,alignItems:"center",fontSize:12,fontWeight:600,textTransform:"none",letterSpacing:"normal",fontFamily:"inherit",color:"var(--ink)",margin:"12px 0"}}>
@@ -916,12 +1106,14 @@ function InvItems({items,saveItems,figs,edit,onOpenItem}){
       {edit&&<button className="btn btn-pri btn-sm" onClick={function(){setEditing(newInvItem());}}>+ New item</button>}
     </div>
     {!list.length?<div className="empty"><div className="empty-ico">📦</div><div className="empty-txt">{q?"No item matches.":"Start with the critical items: code, name, unit. Everything else refers to them."}</div></div>:
-    <table className="tbl"><thead><tr><th>Code</th><th>Name</th><th>Unit</th><th>Category</th><th>Critical</th><th style={{textAlign:"right"}}>Min. stock</th><th style={{textAlign:"right"}}>Book stock</th><th/></tr></thead>
+    <table className="tbl"><thead><tr><th>Code</th><th>Name</th><th>Unit</th><th>Category</th><th>Critical</th><th style={{textAlign:"right"}}>Min. stock</th><th style={{textAlign:"right"}} title="Calendar days between the order and the delivery on site">Lead time (days)</th><th style={{textAlign:"right"}}>Book stock</th><th/></tr></thead>
       <tbody>{list.map(function(it){
         return <tr key={it.id} onClick={function(){setEditing(it);}} style={{cursor:"pointer",opacity:it.archived?.5:1}}>
           <td><b>{it.code}</b></td><td>{it.name}{it.archived&&<span className="pill" style={{marginLeft:6,background:"#eceae3",color:"#555"}}>archived</span>}</td><td>{it.unit}</td><td>{it.category}</td>
           <td>{it.critical?<span style={{color:"var(--gold-ink)"}}>★</span>:""}</td>
           <td style={{textAlign:"right"}}>{_invNum(it.minStock)?invFmt(it.minStock):""}</td>
+          <td style={{textAlign:"right"}} onClick={function(e){if(edit)e.stopPropagation();}}>{edit?<input type="text" inputMode="numeric" key={it.id+"|"+(it.leadDays||"")} defaultValue={_invNum(it.leadDays)||""} placeholder="–" onKeyDown={function(e){if(e.key==="Enter")e.target.blur();}}
+            onBlur={function(e){var v=parseLeadDays(e.target.value);if(v===_invNum(it.leadDays)){e.target.value=v||"";return;}_invUpsert(items,saveItems,Object.assign({},it,{leadDays:v}));}} title="Days, or e.g. 6 weeks" style={{width:70,textAlign:"right",padding:"3px 6px",fontSize:12}}/>:_invNum(it.leadDays)||""}</td>
           <td style={{textAlign:"right",fontWeight:700,color:figs[it.id].low?"#ef6c00":undefined}}>{invFmt(figs[it.id].book)}</td>
           <td onClick={function(e){e.stopPropagation();}}><button className="btn btn-sm" onClick={function(){onOpenItem(it.id);}}>📊</button></td>
         </tr>;
@@ -945,7 +1137,7 @@ function InvItemEditor({item,items,cats,edit,onSave,onDelete,onClose}){
   return <InvModal title="📦 Item" width={620} onClose={onClose} footer={<>
       {onDelete&&<button className="btn btn-danger" onClick={function(){onDelete(d);}} style={{marginRight:"auto"}}>Delete</button>}
       <button className="btn" onClick={onClose}>{ro?"Close":"Cancel"}</button>
-      {!ro&&<button className="btn btn-pri" disabled={!d.name.trim()||!d.unit||dup} onClick={function(){onSave(Object.assign({},d,{code:d.code.trim(),name:d.name.trim(),category:(d.category||"").trim(),minStock:_invNum(d.minStock)}));}}>✓ Save</button>}
+      {!ro&&<button className="btn btn-pri" disabled={!d.name.trim()||!d.unit||dup} onClick={function(){onSave(Object.assign({},d,{code:d.code.trim(),name:d.name.trim(),category:(d.category||"").trim(),minStock:_invNum(d.minStock),leadDays:_invNum(d.leadDays)}));}}>✓ Save</button>}
     </>}>
     <div className="frow">
       <div className="fg" style={{flex:"0 0 140px"}}><label>Code</label><input type="text" disabled={ro} value={d.code} onChange={function(e){set({code:e.target.value});}} autoFocus/>
@@ -958,6 +1150,7 @@ function InvItemEditor({item,items,cats,edit,onSave,onDelete,onClose}){
       <div className="fg"><label>Category</label><input type="text" list="inv-cats" disabled={ro} value={d.category} placeholder="e.g. Waterproofing" onChange={function(e){set({category:e.target.value});}}/>
         <datalist id="inv-cats">{cats.map(function(x){return <option key={x} value={x}/>;})}</datalist></div>
       <div className="fg"><label>Minimum stock</label><InvQtyInput disabled={ro} width={"100%"} value={d.minStock||""} onChange={function(v){set({minStock:v});}}/></div>
+      <div className="fg"><label>Lead time (calendar days)</label><InvQtyInput disabled={ro} width={"100%"} value={d.leadDays||""} onChange={function(v){set({leadDays:v});}}/></div>
     </div>
     <div style={{display:"flex",gap:18,marginBottom:12}}>
       <label style={{display:"flex",gap:6,alignItems:"center",fontSize:12,fontWeight:600,textTransform:"none",letterSpacing:"normal",fontFamily:"inherit",color:"var(--ink)"}}><input type="checkbox" disabled={ro} checked={!!d.critical} onChange={function(){set({critical:!d.critical});}}/> ★ Critical item</label>
@@ -973,7 +1166,7 @@ function InvPasteModal({items,onImport,onClose}){
       <button className="btn" onClick={onClose}>Cancel</button>
       <button className="btn btn-pri" disabled={!res.items.length} onClick={function(){onImport(res.items);}}>Add {res.items.length} item{res.items.length===1?"":"s"}</button>
     </>}>
-    <div style={{fontSize:12,color:"#555",marginBottom:8}}>Copy the columns from Excel, in this order: <b>code · name · unit · category · minimum stock · critical (Y/N)</b>. Only code and name are required. Critical is Y when left empty.</div>
+    <div style={{fontSize:12,color:"#555",marginBottom:8}}>Copy the columns from Excel, in this order: <b>code · name · unit · category · minimum stock · critical (Y/N) · lead time (days, or “6 weeks”)</b>. Only code and name are required. Critical is Y when left empty.</div>
     <textarea rows={10} value={text} onChange={function(e){setText(e.target.value);}} style={{width:"100%",fontFamily:"var(--font-mono)",fontSize:12}} placeholder={"WP-01\tBituminous membrane 4 mm\troll\tWaterproofing\t20\tY"}/>
     {res.items.length>0&&<div style={{fontSize:12,marginTop:8}}>{res.items.length} new item{res.items.length===1?"":"s"}: {res.items.slice(0,8).map(function(it){return invItemLabel(it)+" ("+it.unit+")";}).join(", ")}{res.items.length>8?"…":""}</div>}
     {res.skipped.length>0&&<div style={{fontSize:12,color:"#ef6c00",marginTop:4}}>Already in the catalogue, skipped: {res.skipped.join(", ")}</div>}
@@ -988,18 +1181,20 @@ function invOpenReport(list,figs,issues){
   var w=invWhereUsed(issues,"",t,"zone");
   var td=function(v,b){return'<td style="text-align:right;'+(b?"font-weight:700;":"")+'">'+v+"</td>";};
   var rows=list.map(function(it){
-    var f=figs[it.id];
+    var f=figs[it.id],c=f.fc;
     return"<tr><td>"+(it.critical?"★ ":"")+"<b>"+E(it.code)+"</b> "+E(it.name)+"</td><td>"+E(it.unit)+"</td>"+td(invFmt(f.ordered))+td(invFmt(f.deliveredAll))+td(f.outstanding?invFmt(f.outstanding):"—")+td(invFmt(f.issuedAll))
       +td(f.lastCountDate?invFmt(f.lastCountQty)+" <small>"+E(fmtDate(f.lastCountDate))+"</small>":"—")+td(invFmt(f.book)+(f.low?" ⚠":""),true)
-      +td(f.periods.length?invFmt(f.consumed):"—")+td(f.periods.length?invFmt(f.untraced):"—")+td(f.avg===null?"—":invFmt(f.avg,1),true)+td(f.cover===null?"—":invFmt(f.cover,1)+" mo")+"</tr>";
+      +td(f.periods.length?invFmt(f.consumed):"—")+td(f.periods.length?invFmt(f.untraced):"—")+td(!c.rate?"—":(c.src==="issues"?"≈ ":"")+invFmt(c.rate,1),true)+td(c.cover===null?"—":invFmt(Math.max(0,c.cover),1)+" mo")
+      +td(!c.rate?"—":(c.state==="out"||c.state==="gap"?'<span style="color:#b3302a">':"<span>")+(c.state==="out"?"Out of stock":E(fmtDate(c.runOut)))+(c.gap?" · "+c.gap.days+" d without":"")+(c.late.length?" · "+c.late.length+" PO late":"")+"</span>")
+      +td(!c.rate?"—":c.orderBy?(c.orderBy<=t?'<b style="color:#b3302a">Now</b>':E(fmtDate(c.orderBy))):"no lead time")+"</tr>";
   }).join("");
   var whereRows=list.filter(function(it){return w.byItem[it.id];}).map(function(it){
     var row=w.byItem[it.id];
     return"<tr><td>"+E(invItemLabel(it))+" ("+E(it.unit)+")</td><td>"+Object.keys(row).sort(function(a,b){return row[b]-row[a];}).map(function(p){return E(p)+": <b>"+invFmt(row[p])+"</b>";}).join(" · ")+"</td></tr>";
   }).join("");
   var html="<h1>Inventory — critical items</h1><div class=\"sub\">Riviera Tower · situation at "+E(fmtDate(t))+"</div>"
-    +"<h2>Balance per item</h2><table><tr><th>Item</th><th>Unit</th><th>Ordered</th><th>Delivered</th><th>Still on PO</th><th>Issued</th><th>Last count</th><th>Book stock</th><th>Consumed</th><th>Not traced</th><th>Avg / month</th><th>Cover</th></tr>"+rows+"</table>"
-    +"<div style=\"font-size:10px;color:#8b8578\">Consumed = opening + delivered − counted stock, between stock counts. Not traced = consumed − recorded issues. ⚠ = below minimum stock.</div>"
+    +"<h2>Balance per item</h2><table><tr><th>Item</th><th>Unit</th><th>Ordered</th><th>Delivered</th><th>Still on PO</th><th>Issued</th><th>Last count</th><th>Book stock</th><th>Consumed</th><th>Not traced</th><th>Avg / month</th><th>Cover</th><th>Runs out</th><th>Order before</th></tr>"+rows+"</table>"
+    +"<div style=\"font-size:10px;color:#8b8578\">Consumed = opening + delivered − counted stock, between stock counts. Not traced = consumed − recorded issues. ⚠ = below minimum stock. ≈ = pace estimated from the issues, no stock count yet. Order before = the day the stock reaches the minimum − lead time; a late or undated PO is not counted on.</div>"
     +(whereRows?"<h2>Where used — all time, by zone</h2><table><tr><th>Item</th><th>Issued per zone</th></tr>"+whereRows+"</table>":"");
   openReport("INVENTORY - "+t,html);
 }
@@ -1007,10 +1202,11 @@ function invExportXlsx(list,figs,issues){
   if(!window.XLSX||!window.XLSX.utils||!window.XLSX.writeFile){safeAlert("The Excel library is not loaded.");return;}
   var byId={};list.forEach(function(it){byId[it.id]=it;});
   var bal=list.map(function(it){
-    var f=figs[it.id];
+    var f=figs[it.id],c=f.fc;
     return{"Code":it.code,"Item":it.name,"Unit":it.unit,"Category":it.category,"Critical":it.critical?"Y":"","Ordered":f.ordered,"Delivered":f.deliveredAll,"Still on PO":f.outstanding,
       "Issued":f.issuedAll,"Last count date":f.lastCountDate||"","Last count":f.lastCountDate?f.lastCountQty:"","Book stock":f.book,"Min stock":_invNum(it.minStock)||"",
-      "Consumed (counts)":f.periods.length?f.consumed:"","Not traced":f.periods.length?f.untraced:"","Avg / month":f.avg===null?"":Math.round(f.avg*100)/100,"Cover (months)":f.cover===null?"":Math.round(f.cover*10)/10};
+      "Consumed (counts)":f.periods.length?f.consumed:"","Not traced":f.periods.length?f.untraced:"","Avg / month":c.rate?Math.round(c.rate*100)/100:"","Avg from":c.src==="count"?"stock counts":c.src==="issues"?"issues (estimate)":"","Cover (months)":c.cover===null?"":Math.round(Math.max(0,c.cover)*10)/10,
+      "Lead time (days)":c.lead||"","Runs out":c.state==="out"?"out of stock":c.runOut,"Order before":c.orderBy,"PO late":c.late.length||"","PO without date":c.undated.length||""};
   });
   var mv=[];
   (issues||[]).forEach(function(s){(s.lines||[]).forEach(function(l){

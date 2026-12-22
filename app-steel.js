@@ -36,7 +36,7 @@ console.log("Steel module",STEEL_VERSION);
 //            docket out of JV steel (freeIssue true)
 function newSteelDocket(o){return Object.assign({id:uuid(),no:"",date:today(),supplier:"",orderRef:"",bbs:"",zone:"",kind:"straight",dest:"site",processor:"",freeIssue:false,totalKg:0,lines:[],heat:"",cert:"",testResult:"",link:"",note:"",createdAt:new Date().toISOString(),createdBy:window._currentUser?window._currentUser.name:""},o||{});}
 function newSteelLine(o){return Object.assign({id:uuid(),mesh:false,dia:"12",ref:"",sheets:0,kgPerSheet:0,kg:0},o||{});}
-function newSteelWbs(o){return Object.assign({id:uuid(),code:"",description:"",zone:"",level:"",mesh:false,theoKg:0,bySplit:false,split:{}},o||{});}
+function newSteelWbs(o){return Object.assign({id:uuid(),code:"",description:"",zone:"",level:"",mesh:false,theoKg:0,bySplit:false,split:{},start:"",finish:""},o||{});}
 // procStock: {PROCESSOR KEY: kg} — stock declared by each processor at this point
 // rts: {wbsId: kg} — remain to be spent, real, typed by hand per WBS line (as the concrete RTS real)
 // notes: {wbsId: text} — explanation per WBS line, editable even on a validated point
@@ -343,6 +343,7 @@ function _stParseNum(v){
 var STEEL_WBSIMP_FIELDS=[
   {k:"",l:"— ignore —"},
   {k:"code",l:"Code"},{k:"description",l:"Description"},{k:"zone",l:"Zone"},{k:"level",l:"Level"},
+  {k:"start",l:"Planned start"},{k:"finish",l:"Planned finish"},
   {k:"type",l:"Type: mesh or rebar (Y/N, \"mesh\"…)"},
   {k:"theoKg",l:"Theoretical total"},
   {k:"dia",l:"Diameter of the row (Ø12, T16, Mesh…)"},{k:"kg",l:"Weight of the row"}
@@ -372,6 +373,8 @@ function steelWbsImpGuess(h){
   if(/(diam|^ø$|^φ$|^dia$|bar size|^size$)/.test(k))return"dia";
   if(/(^code|^wbs|^item|^ref|^n$|^no$|κωδ)/.test(k))return"code";
   if(/(desc|designation|libelle|element|title|name|nom|περιγρ)/.test(k))return"description";
+  if(/\b(start|debut|begin|εναρξη)\b/.test(k))return"start";
+  if(/\b(finish|end|fin|ληξη)\b/.test(k))return"finish";
   if(/(zone|area|ζωνη)/.test(k))return"zone";
   if(/(level|niveau|floor|etage|σταθμ|οροφ)/.test(k))return"level";
   if(/(type|kind|nature|category)/.test(k))return"type";
@@ -422,7 +425,7 @@ function steelWbsImpBuild(rows,map,opts,existing,zones){
     }
     if(!hasQty){skipped.push("row "+rn+" ("+(code||desc)+"): no quantity");continue;}
     var key=steelImpWbsKey(code,desc);
-    if(!groups[key]){groups[key]={code:code,description:desc,zone:"",level:"",type:"",split:{},tot:0,unk:0,rows:[]};order.push(key);}
+    if(!groups[key]){groups[key]={code:code,description:desc,zone:"",level:"",type:"",start:"",finish:"",split:{},tot:0,unk:0,rows:[]};order.push(key);}
     addTo(groups[key],r,split,tot,unk,rn);
     last=key;
   }
@@ -430,6 +433,7 @@ function steelWbsImpBuild(rows,map,opts,existing,zones){
     nRows++;g.rows.push(rn);
     if(!g.description)g.description=get(r,"description");
     ["zone","level","type"].forEach(function(f){if(!g[f])g[f]=get(r,f);});
+    ["start","finish"].forEach(function(f){if(!cols[f])return;var v=conImpDate(r[cols[f][0]]);if(isValidDate(v)&&(!g[f]||(f==="start"?v<g[f]:v>g[f])))g[f]=v;});
     Object.keys(split).forEach(function(c){g.split[c]=(g.split[c]||0)+split[c];});
     g.tot+=tot;g.unk+=unk;
   }
@@ -451,6 +455,7 @@ function steelWbsImpBuild(rows,map,opts,existing,zones){
     patch.theoKg=Math.round(patch.theoKg*100)/100;
     if(g.zone)patch.zone=zoneBy[steelImpKey(g.zone)]||g.zone;
     if(g.level)patch.level=g.level;
+    if(g.start)patch.start=g.start;if(g.finish)patch.finish=g.finish;
     var ex=opts.update?byKey[key]:null;
     if(ex){
       if(g.description&&g.code)patch.description=g.description;
@@ -514,7 +519,7 @@ function SteelWbsImportModal({wbs,zones,onImport,onClose}){
   }
   function tOf(list,f){return steelFmtT(list.reduce(function(s,w){return s+steelWbsKg(f?f(w):w);},0));}
   function wLine(w,before){var by=steelWbsByCat(w);return <div key={w.id} style={{marginTop:2}}>
-    <b>{w.code||"—"}</b> {w.description} {w.zone?"· "+w.zone:""}{w.level?" · "+w.level:""} · <b>{steelFmtT(steelWbsKg(w))} t</b>
+    <b>{w.code||"—"}</b> {w.description} {w.zone?"· "+w.zone:""}{w.level?" · "+w.level:""} · <b>{steelFmtT(steelWbsKg(w))} t</b>{w.start||w.finish?" · "+fmtDate(w.start)+" → "+fmtDate(w.finish):""}
     {before&&<span style={{color:"#888"}}> (was {steelFmtT(steelWbsKg(before))} t)</span>}
     <span style={{color:"#888"}}> — {w.mesh?"Welded mesh":Object.keys(by).sort(function(a,b){return steelCatOrder(a)-steelCatOrder(b);}).map(function(c){return c+" "+steelFmtT(by[c]);}).join(" · ")}</span>
   </div>;}
@@ -635,13 +640,14 @@ function SteelStdTable({title,note,first,items,extraHead,foot}){
 }
 
 // ---------------------------------------------------------------- main view
-function SteelView({dockets,saveDockets,wbs,saveWbs,periods,savePeriods,zones,tasks,saveTasks,canEdit,isAdmin,currentUser}){
+function SteelView({dockets,saveDockets,wbs,saveWbs,periods,savePeriods,zones,tasks,saveTasks,canEdit,isAdmin,currentUser,schedules}){
   const [tab,setTab]=useState((periods||[]).length?"analysis":"dockets");
   dockets=dockets||[];wbs=wbs||[];periods=periods||[];
   var edit=canEdit&&_stCan();
   var sortedPeriods=periods.slice().sort(function(a,b){return a.date<b.date?1:-1;});
   var latest=sortedPeriods[0]||null;
   var nCert=dockets.filter(steelCertMissing).length;
+  var schedIx=conSchedIndex(schedules);
 
   function raiseAction(text,note){
     var t=newTask({text:text,note:note||"",tags:["Warning"],owner:currentUser||"",due:addWorkingDays(today(),5)||""});
@@ -661,19 +667,20 @@ function SteelView({dockets,saveDockets,wbs,saveWbs,periods,savePeriods,zones,ta
     <div className="filter-bar">
       {TABS.map(function(t){return <button key={t[0]} className={"fchip"+(tab===t[0]?" on":"")} onClick={function(){setTab(t[0]);}}>{t[1]}</button>;})}
     </div>
-    {tab==="analysis"&&<SteelAnalysis periods={sortedPeriods} dockets={dockets} wbs={wbs} edit={edit} savePeriods={savePeriods} allPeriods={periods} raiseAction={raiseAction} onGoPoints={function(){setTab("points");}}/>}
+    {tab==="analysis"&&<SteelAnalysis periods={sortedPeriods} dockets={dockets} wbs={wbs} edit={edit} savePeriods={savePeriods} allPeriods={periods} raiseAction={raiseAction} schedIx={schedIx} onGoWbs={function(){setTab("wbs");}} onGoPoints={function(){setTab("points");}}/>}
     {tab==="points"&&<SteelPoints periods={sortedPeriods} allPeriods={periods} savePeriods={savePeriods} dockets={dockets} wbs={wbs} edit={edit} isAdmin={isAdmin}/>}
     {tab==="dockets"&&<SteelDockets dockets={dockets} saveDockets={saveDockets} zones={zones} edit={edit} periods={periods} raiseAction={raiseAction}/>}
-    {tab==="wbs"&&<SteelWbs wbs={wbs} saveWbs={saveWbs} zones={zones} edit={edit} latest={latest}/>}
+    {tab==="wbs"&&<SteelWbs wbs={wbs} saveWbs={saveWbs} zones={zones} edit={edit} latest={latest} schedules={schedules} schedIx={schedIx}/>}
   </div>;
 }
 
 // ---------------------------------------------------------------- analysis
-function SteelAnalysis({periods,dockets,wbs,edit,savePeriods,allPeriods,raiseAction,onGoPoints}){
+function SteelAnalysis({periods,dockets,wbs,edit,savePeriods,allPeriods,raiseAction,onGoPoints,schedIx,onGoWbs}){
   const [pid,setPid]=useState(periods[0]?periods[0].id:"");
   const [byDia,setByDia]=useState(false);
-  if(!periods.length)return <div className="empty"><div className="empty-ico">🗓</div><div className="empty-txt">No financial point yet.</div>
-    <div style={{marginTop:12}}><button className="btn btn-pri" onClick={onGoPoints}>Go to Financial points</button></div></div>;
+  if(!periods.length)return <div><div className="empty"><div className="empty-ico">🗓</div><div className="empty-txt">No financial point yet.</div>
+    <div style={{marginTop:12}}><button className="btn btn-pri" onClick={onGoPoints}>Go to Financial points</button></div></div>
+    <SteelCurve d={steelCurveData(wbs,dockets,[],schedIx)} onDates={onGoWbs}/></div>;
   var p=periods.find(function(q){return q.id===pid;})||periods[0];
   var f=steelFigures(p,dockets,wbs);
   var sSite=steelStdSite(f),sAll=steelStdOverall(f);
@@ -690,6 +697,7 @@ function SteelAnalysis({periods,dockets,wbs,edit,savePeriods,allPeriods,raiseAct
   }
 
   var hist=periods.slice().reverse().map(function(q){return{p:q,f:steelFigures(q,dockets,wbs)};});
+  var curve=steelCurveData(wbs,dockets,hist,schedIx);
   var R={textAlign:"right"};
   // per diameter: standard columns; consumed (and so loss / gain, EOS) only when the data behind it is split
   var diaItems=f.rows.map(function(r){return{key:r.cat,label:<b>{r.cat}</b>,s:steelStdCat(r),sub:"delivered "+steelFmtT(r.delivered)+" t · stock "+(r.stock===null?"—":steelFmtT(r.stock)+" t")};});
@@ -709,7 +717,7 @@ function SteelAnalysis({periods,dockets,wbs,edit,savePeriods,allPeriods,raiseAct
         <input type="checkbox" checked={byDia} onChange={function(){setByDia(!byDia);}}/> By diameter
       </label>
       <div style={{flex:1}}/>
-      <button className="btn btn-sm" onClick={function(){steelOpenReport(p,f,hist,wbs);}}>Report</button>
+      <button className="btn btn-sm" onClick={function(){steelOpenReport(p,f,hist,wbs,curve);}}>Report</button>
       {edit&&(flagged||procFlagged.length>0)&&!p.actionRef&&<button className="btn btn-sm" onClick={raise}>⚑ Raise action</button>}
       {p.actionRef&&<span className="pill" style={{background:"#fff3e0",color:"#ef6c00"}}>⚑ action raised</span>}
     </div>
@@ -757,27 +765,155 @@ function SteelAnalysis({periods,dockets,wbs,edit,savePeriods,allPeriods,raiseAct
       ?<SteelStdStrip s={sAll} bg="#f2f0ec" title="Overall JV balance — site + processors" note={"purchased "+steelFmtT(f.overall.purchased)+" t − all stock "+steelFmtT(f.overall.stock)+" t = consumed incl. processing loss"}/>
       :<div className="card" style={{fontSize:12,color:"#ef6c00",marginBottom:16}}>Overall JV balance: needs the stock declared by {f.missingProcStock.join(", ")} at this point (🗓 Financial points).</div>)}
 
-    {hist.length>1&&<SteelChart hist={hist}/>}
+    <SteelCurve d={curve} onDates={onGoWbs}/>
     <SteelStdTable title="Loss / gain of steel, per financial point" note="site · click a line to open it" first="Point" items={histItems} extraHead={["Overall var EOS"]}/>
   </div>;
 }
 
 // Cumulative delivered / consumed / earned across the financial points. Plain SVG.
-function SteelChart({hist}){
-  var W=720,H=200,L=44,R=10,T=12,B=26;
-  var max=Math.max.apply(null,hist.map(function(h){return Math.max(h.f.delivered,h.f.consumed,h.f.theo);}).concat([1]));
-  var x=function(i){return L+(hist.length===1?0:i*(W-L-R)/(hist.length-1));};
-  var y=function(v){return T+(H-T-B)*(1-v/max);};
-  var line=function(key){return hist.map(function(h,i){return x(i)+","+y(Math.max(0,h.f[key]));}).join(" ");};
-  var S=[["delivered","#0f5299","Delivered"],["consumed","#14171c","Consumed"],["theo","#c9a84c","Earned"]];
-  return <div className="card" style={{overflowX:"auto"}}>
-    <svg viewBox={"0 0 "+W+" "+H} style={{width:"100%",minWidth:480,height:"auto"}}>
-      {[0,.5,1].map(function(g){return <g key={g}><line x1={L} x2={W-R} y1={y(max*g)} y2={y(max*g)} stroke="#eee"/><text x={L-6} y={y(max*g)+3} fontSize="9" textAnchor="end" fill="#888">{steelFmtT(max*g)}</text></g>;})}
-      {S.map(function(s){return <polyline key={s[0]} points={line(s[0])} fill="none" stroke={s[1]} strokeWidth="2" strokeDasharray={s[0]==="theo"?"5 3":undefined}/>;})}
-      {hist.map(function(h,i){return <text key={h.p.id} x={x(i)} y={H-8} fontSize="9" textAnchor="middle" fill="#888">{fmtDate(h.p.date)}</text>;})}
-    </svg>
-    <div style={{display:"flex",gap:14,fontSize:11,color:"#555"}}>{S.map(function(s){return <span key={s[0]}><span style={{display:"inline-block",width:14,height:3,background:s[1],verticalAlign:"middle",marginRight:4}}/>{s[2]} (t)</span>;})}</div>
+// Curve over time, one column per week at real dates (same layout as the concrete, KPI and
+// Manpower curves): planned = budget of each WBS spread over its dates (typed, or those of its
+// linked schedule tasks), delivered = dockets of the week, earned and consumed = one point per
+// financial point, placed on its day. A WBS without dates is not in the planned line.
+var STEEL_COL={plan:"#c9a84c",del:"#0f5299",earn:"#2e7a57",cons:"#14171c",bud:"#8b8578"};
+function steelCurveData(wbs,dockets,hist,ix){
+  var t=today(),eff=conEffectiveWbs(wbs||[],ix||{}),plan={},undated=[],dated=[],total=0;
+  eff.forEach(function(w){
+    var kg=steelWbsKg(w);if(!(kg>0))return;total+=kg;
+    if(conSpread(kg,w.start,w.finish,plan,true))dated.push(w);else undated.push(w);
+  });
+  var del={};(dockets||[]).forEach(function(d){if(!steelOnSite(d)||!isValidDate(d.date)||d.date>t)return;var m=kpiMonday(d.date);del[m]=(del[m]||0)+steelDocketKg(d);});
+  var pts=(hist||[]).filter(function(h){return isValidDate(h.p.date);}).map(function(h){
+    return{id:h.p.id,date:h.p.date,label:h.p.label||"",earned:h.f.theo,consumed:h.f.consumed,
+      earnedDated:dated.reduce(function(s,w){return s+steelWbsKg(w)*steelPct(h.p,w.id)/100;},0),
+      plan:dated.length?dated.reduce(function(s,w){return s+conShareUpTo(steelWbsKg(w),w.start,w.finish,h.p.date);},0):null};
+  });
+  var keys=Object.keys(plan).concat(Object.keys(del),pts.map(function(p){return kpiMonday(p.date);})).sort(),weeks=[];
+  if(!keys.length)return{weeks:[],pts:[],undated:undated,dated:dated,total:total};
+  var now=kpiMonday(t),cp=0,cd=0,hasDel=Object.keys(del).length>0,end=keys[keys.length-1];
+  if(now>=keys[0]&&now>end)end=now;
+  for(var m=keys[0],i=0;m<=end&&i<KPI_MAX_WEEKS;m=addCalDays(m,7),i++){
+    cp+=plan[m]||0;cd+=del[m]||0;
+    weeks.push({week:m,plan:plan[m]||0,del:del[m]||0,cumP:dated.length?cp:null,cumD:hasDel&&m<=now?cd:null});
+  }
+  var fin=dated.reduce(function(s,w){var r=_conRange(w.start,w.finish);return r.b>s?r.b:s;},"");
+  return{weeks:weeks,pts:pts,undated:undated,dated:dated,total:total,finish:fin};
+}
+// Column position (0…n, in weeks) of a date.
+function steelCurveAt(d,iso){return invDays(d.weeks[0].week,iso)/7+1/7;}
+function steelCurveNote(d){
+  var p=d.pts[d.pts.length-1];if(!p||p.plan===null)return null;
+  var g=p.earnedDated-p.plan;
+  return{g:g,txt:"At "+fmtDate(p.date)+": planned "+steelFmtT(p.plan)+" t, earned "+steelFmtT(p.earnedDated)+" t → "+(Math.abs(g)<50?"on the plan":steelFmtT(Math.abs(g))+" t "+(g<0?"behind the plan":"ahead of the plan"))+(d.undated.length?" (WBS with dates only)":"")};
+}
+function steelCurvePrefs(){try{var o=JSON.parse(localStorage.getItem("pp_steel_curve")||"{}");return Object.assign({h:1,z:0,fit:false,bars:true},o&&typeof o==="object"?o:{});}catch(e){return{h:1,z:0,fit:false,bars:true};}}
+function SteelCurve({d,onDates}){
+  const [hi,setHi]=useState(null);
+  const [pref,setPref]=useState(steelCurvePrefs);
+  function setP(k,v){var o=Object.assign({},pref);o[k]=v;setPref(o);try{localStorage.setItem("pp_steel_curve",JSON.stringify(o));}catch(e){}}
+  var ws=d.weeks,n=ws.length,nowIdx=ws.findIndex(function(w){return w.week===kpiMonday(today());});
+  var L=52,Rm=14,T=34,B=40,hs=pref.h>=0&&pref.h<KPI_CURVE_H.length?pref.h:1,H=KPI_CURVE_H[hs]+T,zs=pref.z>=0&&pref.z<KPI_CURVE_Z.length?pref.z:0,fit=!!pref.fit,bars=pref.bars!==false;
+  var lay=useConCols(Math.max(1,n),true,nowIdx,L,Rm,KPI_CURVE_Z[zs]),slot=lay.slot,Wp=lay.Wp;
+  var hide=pref.hide||{},pts=d.pts,pos=pts.map(function(p){return n?steelCurveAt(d,p.date):0;});
+  var all=[["bud","Budget",STEEL_COL.bud,1.4,"6 3",d.dated.length||pts.length],["plan","Planned",STEEL_COL.plan,2.4,"",d.dated.length],["del","Delivered",STEEL_COL.del,2.4,"",ws.some(function(w){return w.cumD!==null;})],
+    ["earn","Earned",STEEL_COL.earn,2.2,"",pts.length],["cons","Consumed",STEEL_COL.cons,2.2,"5 3",pts.length]].filter(function(s){return s[5];});
+  var has=function(k){return !hide[k]&&all.some(function(s){return s[0]===k;});};
+  var warn=d.undated.length>0&&<div style={{fontSize:12,color:"#8a4b00",background:"#fff4dc",border:"1px solid #f0d9a8",borderRadius:8,padding:"6px 10px",marginBottom:8,display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
+    <span>{d.dated.length?<><b>{d.undated.length} WBS without dates</b>, {steelFmtT(d.undated.reduce(function(s,w){return s+steelWbsKg(w);},0))} t of {steelFmtT(d.total)} t not in the planned line.</>:<><b>No planned line yet:</b> the steel WBS have no dates.</>} Type a start and a finish, or link the schedule tasks, in the WBS tab.</span>
+    {onDates&&<button className="btn btn-sm" onClick={onDates}>Go to the WBS</button>}</div>;
+  if(!n)return warn?<div className="card">{warn}</div>:null;
+  var a0=fit?Math.max(0,lay.i0-1):0,a1=fit?Math.min(n-1,lay.i1):n-1,vals=[];
+  for(var i=a0;i<=a1;i++){if(has("plan")&&ws[i].cumP!==null)vals.push(ws[i].cumP);if(has("del")&&ws[i].cumD!==null)vals.push(ws[i].cumD);}
+  pts.forEach(function(p,k){if(pos[k]>=a0&&pos[k]<=a1+1){if(has("earn"))vals.push(p.earned);if(has("cons"))vals.push(p.consumed);}});
+  if(has("bud")&&!fit)vals.push(d.total);
+  if(!vals.length)vals=[0,1];
+  var vMax=Math.max.apply(null,vals),vMin=Math.min.apply(null,vals),rng;
+  if(fit)rng=_conNiceRange(Math.max(0,vMin),vMin+(vMax-vMin)/1.07);else{var mx=_conNiceMax(Math.max(vMax,1));rng={lo:0,hi:mx,ticks:[0,.25,.5,.75,1].map(function(g){return mx*g;})};}
+  var lo=rng.lo,max=rng.hi,x=function(k){return k*slot;},y=function(v){return T+(H-T-B)*(1-(v-lo)/(max-lo));};
+  var cBot=H-B,BH=bars?Math.round((H-T)*0.32):0,bTop=cBot+(bars?16:0),bBot=bTop+BH,Ht=bBot+B,bMax=1;
+  for(var q=a0;q<=a1;q++)bMax=Math.max(bMax,has("plan")?ws[q].plan:0,has("del")?ws[q].del:0);bMax=_conNiceMax(bMax);
+  var yb=function(v){return bBot-(BH-6)*Math.min(v,bMax)/bMax;},bw=Math.max(1.5,Math.min(20,slot>8?(slot-8)/2:slot*0.4));
+  function poly(p,s){return p.length>1?<polyline key={s[0]} points={p.map(function(c){return x(c[0])+","+y(c[1]);}).join(" ")} fill="none" stroke={s[2]} strokeWidth={s[3]} strokeDasharray={s[4]} strokeLinejoin="round"/>:null;}
+  var ser=function(k){return k==="plan"?[[0,0]].concat(ws.map(function(w,i){return[i+1,w.cumP];})):k==="del"?[[0,0]].concat(ws.map(function(w,i){return[i+1,w.cumD];}).filter(function(c){return c[1]!==null;}))
+    :k==="bud"?[[0,d.total],[n,d.total]]:pts.map(function(p,i){return[pos[i],k==="earn"?p.earned:p.consumed];});};
+  var sf={months:ws.map(function(w){return w.week;}),week:true,nowIdx:nowIdx},bt={padding:"1px 7px",fontSize:11,minWidth:0},hw=hi===null?null:ws[hi],note=steelCurveNote(d);
+  var hp=hw?pts.filter(function(p){return kpiMonday(p.date)===hw.week;}):[],lastP=pts.length-1;
+  return <div className="card" style={{marginBottom:16}}>
+    <div style={{display:"flex",gap:10,flexWrap:"wrap",alignItems:"baseline",marginBottom:6}}><div className="card-title" style={{fontSize:15}}>Planned and real, over time</div>
+      {note&&<b style={{fontSize:12.5,color:note.g<-50?"#b3302a":"#1e6b3a"}}>{note.txt}</b>}</div>
+    {warn}
+    <div style={{display:"flex",gap:6,flexWrap:"wrap",alignItems:"center"}}>
+      {all.map(function(s){var off=!!hide[s[0]];return <button key={s[0]} type="button" title={off?"Show this line":"Hide this line"} onClick={function(){var h=Object.assign({},hide);h[s[0]]=!off;setP("hide",h);}}
+        style={{background:"none",border:"none",cursor:"pointer",fontFamily:"inherit",fontSize:11.5,color:"#555",opacity:off?.4:1,padding:"1px 4px",textDecoration:off?"line-through":"none"}}>
+        <svg width="22" height="8"><line x1="0" x2="22" y1="4" y2="4" stroke={s[2]} strokeWidth={s[3]} strokeDasharray={s[4]}/></svg> {s[1]}</button>;})}
+      {lay.scrolls&&<span style={{color:"#888",fontSize:11.5}}>← scroll sideways →</span>}
+    </div>
+    <div style={{display:"flex",gap:6,flexWrap:"wrap",alignItems:"center",fontSize:11,color:"#666",margin:"6px 0"}}>
+      <span>Vertical scale</span>
+      <button className={"fchip"+(!fit?" on":"")} style={bt} onClick={function(){setP("fit",false);}}>From 0</button>
+      <button className={"fchip"+(fit?" on":"")} style={bt} onClick={function(){setP("fit",true);}}>Fit to view</button>
+      <span style={{marginLeft:10}}>Zoom</span>
+      <button className="btn btn-sm" style={bt} disabled={zs<=0} onClick={function(){setP("z",zs-1);}} title="More weeks in view">−</button>
+      <button className="btn btn-sm" style={bt} disabled={zs>=KPI_CURVE_Z.length-1} onClick={function(){var k=zs+1;while(k<KPI_CURVE_Z.length-1&&KPI_CURVE_Z[k]<=slot)k++;setP("z",k);}} title="Wider weeks">＋</button>
+      <button className={"fchip"+(zs===0?" on":"")} style={bt} onClick={function(){setP("z",0);}}>All</button>
+      <span style={{marginLeft:10}}>Height</span>
+      {["S","M","L"].map(function(s,k){return <button key={s} className={"fchip"+(hs===k?" on":"")} style={bt} onClick={function(){setP("h",k);}}>{s}</button>;})}
+      <button className={"fchip"+(bars?" on":"")} style={Object.assign({},bt,{marginLeft:10})} onClick={function(){setP("bars",!bars);}}>Tonnes per week</button>
+    </div>
+    <div ref={lay.boxRef} style={{position:"relative",display:"flex"}}>
+      <svg width={L} height={Ht} style={{flex:"0 0 auto",display:"block"}}>
+        {rng.ticks.map(function(g){return <text key={g} x={L-6} y={y(g)+3} fontSize="10" textAnchor="end" fill="#888">{steelFmtT(g)}</text>;})}
+        {lo>0&&<text x={L-6} y={cBot+12} fontSize="9" textAnchor="end" fill="#b35c00">not from 0</text>}
+        <text x={2} y={12} fontSize="10" fill="#888">tonnes</text>
+        {bars&&<g><text x={L-6} y={yb(bMax)+3} fontSize="10" textAnchor="end" fill="#888">{steelFmtT(bMax)}</text><text x={L-6} y={bBot} fontSize="10" textAnchor="end" fill="#888">0</text></g>}
+      </svg>
+      <div ref={lay.scRef} style={{overflowX:"auto",overflowY:"hidden",flex:"1 1 auto",position:"relative"}}>
+        <div style={{position:"relative",width:Wp}}>
+        <svg width={Wp} height={Ht} style={{display:"block"}} onMouseLeave={function(){setHi(null);}}>
+          <defs><clipPath id="stclip"><rect x={0} y={T-6} width={Wp} height={cBot-T+10}/></clipPath></defs>
+          {ws.map(function(w,i){return <ConColFrame key={w.week} s={sf} i={i} slot={slot} top={T-4} base={bBot} H={Ht}/>;})}
+          <line x1={n*slot} x2={n*slot} y1={T-4} y2={bBot} stroke="#e6e2d8"/><line x1={0} x2={n*slot} y1={bBot+18} y2={bBot+18} stroke="#e6e2d8"/>
+          {rng.ticks.map(function(g,k){return <line key={g} x1={0} x2={n*slot} y1={y(g)} y2={y(g)} stroke={k===0?"#bbb":"#eee"}/>;})}
+          {bars&&ws.map(function(w,i){var cx=i*slot+slot/2;return <g key={w.week}>
+            {has("plan")&&w.plan>0&&<rect x={cx-bw-1} y={yb(w.plan)} width={bw} height={bBot-yb(w.plan)} fill={STEEL_COL.plan} opacity=".8"/>}
+            {has("del")&&w.del>0&&<rect x={cx+1} y={yb(w.del)} width={bw} height={bBot-yb(w.del)} fill={STEEL_COL.del} opacity=".8"/>}</g>;})}
+          {bars&&<line x1={0} x2={n*slot} y1={bBot} y2={bBot} stroke="#bbb"/>}
+          {d.finish&&has("plan")&&(function(){var px=x(steelCurveAt(d,d.finish)),tx="Planned end "+fmtDate(d.finish),e=px>tx.length*5.6+8;return <g><line x1={px} x2={px} y1={14} y2={cBot} stroke="#7a611d" strokeWidth="1.2" strokeDasharray="4 3"/><text x={e?px-4:px+4} y={12} fontSize="10" fontWeight="700" textAnchor={e?"end":"start"} fill="#7a611d">{tx}</text></g>;})()}
+          <g clipPath="url(#stclip)">
+            {all.filter(function(s){return !hide[s[0]];}).map(function(s){return poly(ser(s[0]),s);})}
+            {["cons","earn"].filter(has).map(function(k){return pts.map(function(p,i){var v=k==="earn"?p.earned:p.consumed,c=STEEL_COL[k],o=k==="earn"?p.consumed:p.earned,up=v>o||(v===o&&k==="earn");
+              return <g key={k+p.id}><circle cx={x(pos[i])} cy={y(v)} r="3.2" fill={c}/>{(i===lastP||(pos[i+1]-pos[i])*slot>40)&&<text x={x(pos[i])-5} y={y(v)+(up?-7:14)} fontSize="9.5" textAnchor={x(pos[i])<40?"start":"end"} fill={c} fontWeight="700" stroke="#fff" strokeWidth="3" paintOrder="stroke">{steelFmtT(v)}</text>}</g>;});})}
+          </g>
+          {hi!==null&&<line x1={x(hi+1)} x2={x(hi+1)} y1={T-4} y2={bBot} stroke="#888"/>}
+          {ws.map(function(w,i){return <rect key={w.week} x={i*slot} y={T-4} width={slot} height={bBot-T+4} fill="transparent" onMouseEnter={function(){setHi(i);}}/>;})}
+        </svg>
+        {hw&&<div style={{position:"absolute",top:6,left:x(hi+1),transform:x(hi+1)>Wp/2?"translateX(calc(-100% - 12px))":"translateX(12px)",background:"#fff",border:"1px solid #ddd",borderRadius:8,padding:"6px 10px",fontSize:12,pointerEvents:"none",boxShadow:"0 2px 8px rgba(0,0,0,.08)",whiteSpace:"nowrap",zIndex:2}}>
+          <b>Week of {fmtDate(hw.week)}</b> <span style={{color:"#888"}}>— cumulative at its end</span>
+          {hw.cumP!==null&&<div>Planned: <b>{steelFmtT(hw.cumP)} t</b> <span style={{color:"#888"}}>(+{steelFmtT(hw.plan)})</span></div>}
+          {hw.cumD!==null&&<div>Delivered: <b>{steelFmtT(hw.cumD)} t</b> <span style={{color:"#888"}}>(+{steelFmtT(hw.del)})</span></div>}
+          {hp.map(function(p){return <div key={p.id}>Point {fmtDate(p.date)}: earned <b>{steelFmtT(p.earned)} t</b>, consumed <b>{steelFmtT(p.consumed)} t</b></div>;})}
+        </div>}
+        </div>
+      </div>
+    </div>
   </div>;
+}
+// The same curve for the printed report (static SVG, months on the axis).
+function steelCurveSvg(d){
+  var ws=d.weeks,n=ws.length;if(!n)return"";
+  var W=1000,H=270,L=46,R=8,T=10,B=22,mx=_conNiceMax(Math.max.apply(null,[1,d.total].concat(ws.map(function(w){return Math.max(w.cumP||0,w.cumD||0);}),d.pts.map(function(p){return Math.max(p.earned,p.consumed);}))));
+  var x=function(k){return(L+k*(W-L-R)/n).toFixed(1);},y=function(v){return(T+(H-T-B)*(1-v/mx)).toFixed(1);};
+  var line=function(c,col,da){return c.length>1?'<polyline points="'+c.map(function(q){return x(q[0])+","+y(q[1]);}).join(" ")+'" fill="none" stroke="'+col+'" stroke-width="2"'+(da?' stroke-dasharray="'+da+'"':"")+"/>":"";};
+  var s='<svg viewBox="0 0 '+W+" "+H+'" style="width:100%;height:auto">';
+  [0,.25,.5,.75,1].forEach(function(g){s+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+y(mx*g)+'" y2="'+y(mx*g)+'" stroke="#ddd"/><text x="'+(L-5)+'" y="'+y(mx*g)+'" font-size="10" text-anchor="end" fill="#555">'+steelFmtT(mx*g)+"</text>";});
+  var lx=-99;ws.forEach(function(w,i){if(i&&w.week.slice(0,7)===ws[i-1].week.slice(0,7))return;var px=Number(x(i));s+='<line x1="'+px+'" x2="'+px+'" y1="'+T+'" y2="'+(H-B+4)+'" stroke="#eee"/>';if(px-lx>42){s+='<text x="'+(px+2)+'" y="'+(H-6)+'" font-size="10" fill="#555">'+conFmtMonth(w.week.slice(0,7))+"</text>";lx=px;}});
+  if(d.dated.length)s+=line([[0,0]].concat(ws.map(function(w,i){return[i+1,w.cumP];})),STEEL_COL.plan);
+  s+=line([[0,0]].concat(ws.map(function(w,i){return[i+1,w.cumD];}).filter(function(c){return c[1]!==null;})),STEEL_COL.del);
+  s+=line(d.pts.map(function(p){return[steelCurveAt(d,p.date),p.earned];}),STEEL_COL.earn)+line(d.pts.map(function(p){return[steelCurveAt(d,p.date),p.consumed];}),STEEL_COL.cons,"5 3");
+  d.pts.forEach(function(p){s+='<circle cx="'+x(steelCurveAt(d,p.date))+'" cy="'+y(p.earned)+'" r="3" fill="'+STEEL_COL.earn+'"/><circle cx="'+x(steelCurveAt(d,p.date))+'" cy="'+y(p.consumed)+'" r="3" fill="'+STEEL_COL.cons+'"/>';});
+  var k=function(c,l){return'<span style="margin-right:14px"><span style="display:inline-block;width:18px;height:3px;background:'+c+';vertical-align:middle;-webkit-print-color-adjust:exact;print-color-adjust:exact"></span> '+l+"</span>";},note=steelCurveNote(d);
+  return s+"</svg><div>"+(d.dated.length?k(STEEL_COL.plan,"Planned"):"")+k(STEEL_COL.del,"Delivered")+k(STEEL_COL.earn,"Earned")+k(STEEL_COL.cons,"Consumed (dashed)")+" — tonnes, cumulative</div>"
+    +(note?"<div><b>"+note.txt+"</b></div>":"")+(d.undated.length&&d.dated.length?'<div style="color:#b35c00">'+d.undated.length+" WBS without dates, not in the planned line.</div>":"");
 }
 
 // ---------------------------------------------------------------- financial points
@@ -1183,7 +1319,10 @@ function SteelImportModal({dockets,onImport,onClose}){
 }
 
 // ---------------------------------------------------------------- WBS
-function SteelWbs({wbs,saveWbs,zones,edit,latest}){
+function SteelWbs({wbs,saveWbs,zones,edit,latest,schedules,schedIx}){
+  var eff={};conEffectiveWbs(wbs,schedIx||{}).forEach(function(w){eff[w.id]=w;});
+  var nUn=wbs.filter(function(w){return !_conRange(eff[w.id].start,eff[w.id].finish);}).length;
+  function setDate(w,k,v){var o={};o[k]=v;saveWbs(wbs.map(function(x){return x.id===w.id?Object.assign({},x,o):x;}));}
   const [editing,setEditing]=useState(null);
   const [imp,setImp]=useState(false);
   var total=wbs.reduce(function(s,w){return s+steelWbsKg(w);},0);
@@ -1199,20 +1338,22 @@ function SteelWbs({wbs,saveWbs,zones,edit,latest}){
   }
   return <div>
     <div className="filter-bar">
-      <span style={{fontSize:12,color:"#555"}}>{wbs.length} line{wbs.length===1?"":"s"} · budget <b>{steelFmtT(total)} t</b>{latest?" · earned at "+fmtDate(latest.date)+": "+steelFmtT(earned)+" t · budget remain "+steelFmtT(total-earned)+" t":""}</span>
+      <span style={{fontSize:12,color:"#555"}}>{wbs.length} line{wbs.length===1?"":"s"} · budget <b>{steelFmtT(total)} t</b>{latest?" · earned at "+fmtDate(latest.date)+": "+steelFmtT(earned)+" t · budget remain "+steelFmtT(total-earned)+" t":""}{nUn>0&&<b style={{color:"#b35c00"}}> · {nUn} without dates (not in the planned curve)</b>}</span>
       <div style={{flex:1}}/>
       {edit&&<button className="btn btn-sm" title="Excel / CSV file or pasted cells, any layout: you say what each column holds" onClick={function(){setImp(true);}}>⤓ Import Excel</button>}
       {edit&&<button className="btn btn-pri btn-sm" onClick={function(){setEditing(newSteelWbs());}}>+ WBS line</button>}
     </div>
     {!wbs.length?<div className="empty"><div className="empty-ico">🧱</div><div className="empty-txt">No steel WBS line yet. Import them from the BOQ or the BBS summary (⤓ Import Excel).</div></div>:
     <div style={{overflowX:"auto"}}><table className="tbl">
-      <thead><tr><th>Code</th><th>Description</th><th>Zone</th><th>Level</th><th>Type</th><th style={{textAlign:"right"}}>Budget t</th><th style={{textAlign:"right"}}>Progress</th><th style={{textAlign:"right"}}>Earned t</th><th style={{textAlign:"right"}}>Budget remain t</th><th style={{textAlign:"right"}} title="RTS real typed at the latest financial point">Real remain t</th><th style={{textAlign:"right"}}>Var on the remain t</th><th>Explanation</th></tr></thead>
+      <thead><tr><th>Code</th><th>Description</th><th>Zone</th><th>Level</th><th>Type</th><th>Planned start → finish</th><th style={{textAlign:"right"}}>Budget t</th><th style={{textAlign:"right"}}>Progress</th><th style={{textAlign:"right"}}>Earned t</th><th style={{textAlign:"right"}}>Budget remain t</th><th style={{textAlign:"right"}} title="RTS real typed at the latest financial point">Real remain t</th><th style={{textAlign:"right"}}>Var on the remain t</th><th>Explanation</th></tr></thead>
       <tbody>{wbs.map(function(w){
         var pc=latest?steelPct(latest,w.id):0,br=steelWbsKg(w)*(1-pc/100);
         var hasR=!!latest&&steelRtsHas(latest,w.id),rr=hasR?_stNum(latest.rts[w.id]):0,miss=!!latest&&!hasR&&br>0.5;
         return <tr key={w.id} onClick={function(){setEditing(w);}} style={{cursor:"pointer"}}>
           <td><b>{w.code}</b></td><td>{w.description}</td><td>{w.zone}</td><td>{w.level}</td>
           <td>{w.mesh?"Welded mesh":w.bySplit?"Rebar · by Ø":"Rebar"}</td>
+          <td style={{whiteSpace:"nowrap",fontSize:11}}>{eff[w.id]._schedDates||!edit?<span title={eff[w.id]._schedDates?"Dates of the linked schedule tasks":""}>{eff[w.id]._schedDates?"🗓 ":""}{eff[w.id].start||eff[w.id].finish?fmtDate(eff[w.id].start)+" → "+fmtDate(eff[w.id].finish):"—"}</span>
+            :<span onClick={function(e){e.stopPropagation();}}><DraftDateInput value={w.start||""} onCommit={function(v){setDate(w,"start",v);}} style={{fontSize:11,padding:"2px 3px",width:112}}/> → <DraftDateInput value={w.finish||""} onCommit={function(v){setDate(w,"finish",v);}} style={{fontSize:11,padding:"2px 3px",width:112}}/></span>}</td>
           <td style={{textAlign:"right"}}>{steelFmtT(steelWbsKg(w))}</td>
           <td style={{textAlign:"right"}}>{latest?pc+"%":"—"}</td>
           <td style={{textAlign:"right"}}>{steelFmtT(steelWbsKg(w)*pc/100)}</td>
@@ -1223,12 +1364,12 @@ function SteelWbs({wbs,saveWbs,zones,edit,latest}){
         </tr>;
       })}</tbody>
     </table></div>}
-    {editing&&<SteelWbsEditor line={editing} zones={zones} edit={edit} onSave={upsert} onDelete={wbs.some(function(x){return x.id===editing.id;})&&edit?remove:null} onClose={function(){setEditing(null);}}/>}
+    {editing&&<SteelWbsEditor line={editing} schedules={schedules} schedIx={schedIx} zones={zones} edit={edit} onSave={upsert} onDelete={wbs.some(function(x){return x.id===editing.id;})&&edit?remove:null} onClose={function(){setEditing(null);}}/>}
     {imp&&<SteelWbsImportModal wbs={wbs} zones={zones} onImport={function(next){saveWbs(next);setImp(false);}} onClose={function(){setImp(false);}}/>}
   </div>;
 }
 
-function SteelWbsEditor({line,zones,edit,onSave,onDelete,onClose}){
+function SteelWbsEditor({line,schedules,schedIx,zones,edit,onSave,onDelete,onClose}){
   const [w,setW]=useState(line);
   function set(p){setW(Object.assign({},w,p));}
   var ro=!edit;
@@ -1244,6 +1385,11 @@ function SteelWbsEditor({line,zones,edit,onSave,onDelete,onClose}){
         <div className="fg"><label>Zone</label><select disabled={ro} value={w.zone} onChange={function(e){set({zone:e.target.value});}}><option value="">—</option>{(zones||[]).map(function(z){return <option key={z}>{z}</option>;})}{w.zone&&(zones||[]).indexOf(w.zone)<0&&<option>{w.zone}</option>}</select></div>
         <div className="fg"><label>Level</label><input type="text" disabled={ro} value={w.level} onChange={function(e){set({level:e.target.value});}}/></div>
       </div>
+      <div className="frow">
+        <div className="fg"><label>Planned start</label><input type="date" disabled={ro||!!w.datesFromSched} value={w.start||""} onChange={function(e){set({start:e.target.value});}}/></div>
+        <div className="fg"><label>Planned finish</label><input type="date" disabled={ro||!!w.datesFromSched} value={w.finish||""} onChange={function(e){set({finish:e.target.value});}}/></div>
+      </div>
+      <ConSchedLinks w={w} ix={schedIx||{}} edit={!ro} schedules={schedules} onChange={function(p){if(p.schedLinks&&!p.schedLinks.length)p.datesFromSched=false;set(p);}}/>
       <label style={{display:"flex",gap:6,alignItems:"center",fontSize:13,fontWeight:600,marginBottom:10}}>
         <input type="checkbox" disabled={ro} checked={!!w.mesh} onChange={function(){set({mesh:!w.mesh});}}/> Welded mesh line
       </label>
@@ -1265,7 +1411,7 @@ function SteelWbsEditor({line,zones,edit,onSave,onDelete,onClose}){
 }
 
 // ---------------------------------------------------------------- report
-function steelOpenReport(p,f,hist,wbs){
+function steelOpenReport(p,f,hist,wbs,curve){
   var E=typeof esc==="function"?esc:function(s){return String(s===undefined||s===null?"":s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});};
   var td=function(v,b,col,bg){return'<td style="text-align:right;white-space:nowrap;'+(b?"font-weight:700;":"")+(col?"color:"+col+";":"")+(bg?"background:"+bg+";":"")+'">'+v+"</td>";};
   // standard columns (STEEL_STD_COLS), same as the screen
@@ -1299,6 +1445,7 @@ function steelOpenReport(p,f,hist,wbs){
       +(f.overall?"<div>Overall JV: purchased "+steelFmtT(f.overall.purchased)+" t − stock site + processors "+steelFmtT(f.overall.stock)+" t = consumed "+steelFmtT(f.overall.consumed)+" t.</div>"
         :"<div>Overall JV balance not computed: no stock declared by "+E(f.missingProcStock.join(", "))+".</div>"):"")
     +(wbsRows?"<h2>Per WBS line</h2><table><tr><th>Code</th><th>Description</th><th>Zone</th><th>Budget t</th><th>Progress</th><th>Earned t</th><th>Budget remain t</th><th>Real remain t</th><th>Var on the remain t</th><th>Explanation</th></tr>"+wbsRows+"</table>":"")
+    +(curve&&curve.weeks.length?"<h2>Planned and real, over time</h2>"+steelCurveSvg(curve):"")
     +"<h2>Loss / gain of steel, per financial point</h2><table>"+stdHead("Point",["Overall var EOS"])+histRows+"</table>"
     +(p.note?"<h2>Note</h2><div>"+E(p.note)+"</div>":"");
   var title="STEEL - "+(p.date||"")+(p.label?" - "+p.label:"");

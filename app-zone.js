@@ -564,7 +564,7 @@ function ZoneActionRow({task,rooms,onUpdate,onDelete,onOpenRoomModal,people,tags
   </div>;
 }
 
-function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setMemory,peopleEmails,defaultCC,kpis,saveKpis,meetings,saveMeetings,zoneOwners,schedules,saveSchedules,tenders,saveTenders,pkgOwners,onNavTender,readiness,saveReadiness}){
+function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setMemory,peopleEmails,defaultCC,kpis,saveKpis,meetings,saveMeetings,zoneOwners,schedules,saveSchedules,tenders,saveTenders,pkgOwners,onNavTender,readiness,saveReadiness,conWbs}){
   var mem=memory||{};
   // A "jump here" request left by the tender view takes priority over the remembered state.
   var jumpZone="",jumpTab="",jumpKpi=useRef(null);
@@ -1437,7 +1437,8 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
                 <button className="btn btn-sm btn-danger" onClick={function(){delKpi(kpi.id);}}>Delete</button>
               </div>
               <KpiForecast kpi={kpi} weeks={weeks} pace={pace}/>
-              <KpiMissing weeks={weeks} onZero={function(l){setKpiZero(kpi,l);}}/>
+              <KpiPourPanel kpi={kpi} conWbs={conWbs} onSave={replaceKpi}/>
+              <KpiMissing weeks={weeks} con={kpi._con} onZero={kpi._con?null:function(l){setKpiZero(kpi,l);}}/>
               {kpiParts(kpi).length?<KpiZoneCurves kpi={kpi} weeks={weeks}/>:<React.Fragment>
                 <KpiCurve key={weeks.length?"on":"off"} kpi={kpi} weeks={weeks} pace={pace} base={kpi.baseline} unit={kpi.unit||""}/>
                 <KpiCurvePrint weeks={weeks} pace={pace} base={kpi.baseline} unit={kpi.unit||""}/></React.Fragment>}
@@ -1466,10 +1467,10 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
                         </td>
                         <td style={{textAlign:"right",color:"#888"}}>{w.plannedCum.toLocaleString()}</td>
                         {parts.map(function(p){var v=(bp[w.monday]||{})[p.id];return <td key={p.id} style={{textAlign:"right"}}>
-                          <input type="text" inputMode="decimal" defaultValue={v==null?"":v} key={w.monday+p.id+"|"+(v==null?"":v)} onBlur={function(e){var nv=e.target.value.trim();if(nv===(v==null?"":String(v)))return;if(nv!==""&&isNaN(kpiNum(nv))){e.target.value=v==null?"":v;return;}setKpiWeekPart(kpi.id,w.monday,p.id,nv);}} onKeyDown={function(e){if(e.key==="Enter")e.target.blur();}} placeholder="–" style={{width:58,padding:"4px 4px",fontSize:11,textAlign:"right"}}/>
+                          {kpi._con?<span>{v?kpiFmt(v):""}</span>:<input type="text" inputMode="decimal" defaultValue={v==null?"":v} key={w.monday+p.id+"|"+(v==null?"":v)} onBlur={function(e){var nv=e.target.value.trim();if(nv===(v==null?"":String(v)))return;if(nv!==""&&isNaN(kpiNum(nv))){e.target.value=v==null?"":v;return;}setKpiWeekPart(kpi.id,w.monday,p.id,nv);}} onKeyDown={function(e){if(e.key==="Enter")e.target.blur();}} placeholder="–" style={{width:58,padding:"4px 4px",fontSize:11,textAlign:"right"}}/>}
                         </td>;})}
                         <td style={{textAlign:"right"}}>
-                          {parts.length&&(bp[w.monday]||(kpi.weeklyActuals||{})[w.monday]===undefined)
+                          {kpi._con?<b title="From the concrete pours">{w.typed?kpiFmt(w.actualThis):""}</b>:parts.length&&(bp[w.monday]||(kpi.weeklyActuals||{})[w.monday]===undefined)
                             ?<b>{w.actualThis?kpiFmt(w.actualThis):""}</b>
                             :<input type="number" value={w.typed?kpi.weeklyActuals[w.monday]:""} title={parts.length?"Typed as a total before the breakdown by zone (unallocated)":""} onChange={function(e){setKpiWeekActual(kpi.id,w.monday,e.target.value);}} placeholder="–" style={{width:80,padding:"5px 5px",fontSize:11,textAlign:"right"}}/>}
                         </td>
