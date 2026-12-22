@@ -579,6 +579,23 @@ const cloudStore={
 // the changes waiting for the next one, and whether a server snapshot was held meanwhile.
 var _ppSaves={},_ppListSetters={};
 function _ppSaveBusy(key){var st=_ppSaves[key];return !!(st&&(st.busy||st.next));}
+// Same idea for a plain map (the weekly quantities of a KPI: {monday: qty} or {monday: {zone: qty}}):
+// only the entries this client changed are replayed, so two people can fill two weeks — or two
+// zones of the same week — of one KPI at the same time.
+function mergeMapChanges(b,x,r){
+  function isMap(v){return !!v&&typeof v==="object"&&!Array.isArray(v);}
+  b=isMap(b)?b:{};x=isMap(x)?x:{};
+  var out=Object.assign({},isMap(r)?r:{});
+  Object.keys(Object.assign({},b,x)).forEach(function(k){
+    if(JSON.stringify(b[k])===JSON.stringify(x[k]))return;
+    if(isMap(b[k])||isMap(x[k])){
+      var m=mergeMapChanges(b[k],x[k],out[k]);
+      if(Object.keys(m).length)out[k]=m;else delete out[k];
+    }else if(x[k]===undefined)delete out[k];
+    else out[k]=x[k];
+  });
+  return out;
+}
 function mergeListChanges(base,next,remote){
   base=base||[];next=next||[];
   if(!Array.isArray(remote))return{list:next};
@@ -611,7 +628,7 @@ function mergeListChanges(base,next,remote){
     var p=patches[r.id];
     if(!p){out.push(r);return;}
     var b=bMap[r.id],x=nMap[r.id];
-    var u=Object.assign({},r);
+    var u=Object.assign({},r),kpiMaps=false;
     p.forEach(function(k){
       if(x[k]===undefined){delete u[k];return;}
       // A field that is itself a list of items with ids (schedule rows, contracts,
@@ -621,8 +638,19 @@ function mergeListChanges(base,next,remote){
       if(Array.isArray(b[k])&&Array.isArray(x[k])&&Array.isArray(r[k])){
         var inner=mergeListChanges(b[k],x[k],r[k]);
         u[k]=inner.noop?r[k]:inner.list;
-      }else u[k]=x[k];
+      }else if(k==="weeklyActuals"||k==="weeklyByPart"){u[k]=mergeMapChanges(b[k],x[k],r[k]);kpiMaps=true;}
+      else u[k]=x[k];
     });
+    // KPI: a week typed by zone always totals its zones, whoever typed each of them.
+    if(kpiMaps&&u.weeklyByPart){
+      var wa=Object.assign({},u.weeklyActuals||{}),zIds={};
+      (u.parts||[]).forEach(function(z){zIds[z.id]=true;});
+      Object.keys(u.weeklyByPart).forEach(function(m){
+        var wk=u.weeklyByPart[m]||{},ps=Object.keys(wk).filter(function(p){return zIds[p];});   // a zone deleted meanwhile no longer counts
+        if(ps.length)wa[m]=ps.reduce(function(s,p){return s+(Number(wk[p])||0);},0);
+      });
+      u.weeklyActuals=wa;
+    }
     out.push(u);
   });
   // New items go where this client put them: right after the item that precedes them in
@@ -4414,33 +4442,19 @@ function KPICurveChart({kpi,weeks}){
   var chartW=W-padL-padR,chartH=H-padT-padB;
   var target=Number(kpi.totalTarget)||0;
 
-  var actualWeeks=weeks.filter(function(w){return w.isPast||w.isCurrent||(kpi.weeklyActuals||{})[w.monday]!==undefined;});
-  var latestDone=actualWeeks.length?actualWeeks[actualWeeks.length-1]:null;
-
-  // Projections only make sense once real production has started — anchoring the
-  // "avg to date" rate on week 0 of an empty schedule would understate it badly.
-  var firstProdIdx=weeks.findIndex(function(w){return w.actualThis>0;});
-  var projAvg=null,projLast3=null;
-  function buildProjection(rate){
-    if(!latestDone||!(rate>0))return{pts:[],finishLabel:"no finish at current rate"};
-    var pts=[[latestDone.weekIndex,latestDone.actualCum]];
-    var finishLabel=null;
-    for(var j=latestDone.weekIndex+1;j<weeks.length;j++){
-      var v=latestDone.actualCum+rate*(j-latestDone.weekIndex);
-      if(target>0&&v>=target){pts.push([j,target]);finishLabel=fmtDate(weeks[j].monday);break;}
-      pts.push([j,v]);
-    }
-    if(!finishLabel)finishLabel="beyond "+fmtDate(weeks[weeks.length-1].monday);
-    return{pts:pts,finishLabel:finishLabel};
+  // Status, paces and finishes come from kpiPace (app-zone.js), like the tiles under the curve.
+  // The week in progress is drawn only once a quantity is typed.
+  var actualWeeks=weeks.filter(function(w){return w.isPast||w.typed;});
+  var pace=kpiPace(kpi,weeks),projAvg=null,projLast3=null;
+  function buildProjection(rate,fin){
+    if(!(rate>0)||!fin)return{pts:[],finishLabel:"no finish at current rate"};
+    var pts=[[pace.ref.weekIndex,pace.ref.actualCum]];
+    for(var j=pace.ref.weekIndex+1;j<weeks.length&&j<=fin.index;j++)pts.push([j,Math.min(target,pace.ref.actualCum+rate*(j-pace.ref.weekIndex))]);
+    return{pts:pts,finishLabel:fmtDate(fin.monday)+(fin.late?" (after the planned end)":"")};
   }
-  if(latestDone&&latestDone.actualCum>0&&firstProdIdx>-1){
-    var elapsedSinceStart=Math.max(1,latestDone.weekIndex-firstProdIdx+1);
-    projAvg=buildProjection(latestDone.actualCum/elapsedSinceStart);
-    var pastWeeks=weeks.filter(function(w){return w.isPast;});
-    var last3=pastWeeks.slice(-3);
-    if(last3.length===3){
-      projLast3=buildProjection(last3.reduce(function(s,w){return s+w.actualThis;},0)/3);
-    }
+  if(pace.ref&&pace.avg>0&&pace.remaining>0){
+    projAvg=buildProjection(pace.avg,pace.avgFinish);
+    projLast3=buildProjection(pace.last3,pace.last3Finish);
   }
 
   var maxVal=Math.max(target,...weeks.map(function(w){return w.actualCum;}),
@@ -4675,7 +4689,10 @@ function App(){
   const [rooms,setRooms]=useState([]);
   const saveRooms=d=>{setRooms(d);queuedListSave(KEYS_ROOMS,roomsRef,roomsQueue,d);};
   const [kpis,setKpis]=useState([]);
-  const saveKpis=d=>{setKpis(d);sync(KEYS_KPIS,d);};
+  const kpisRef=useRef([]);
+  const kpisQueue=useRef(Promise.resolve());
+  useEffect(function(){kpisRef.current=kpis;},[kpis]);
+  const saveKpis=d=>{setKpis(d);queuedListSave(KEYS_KPIS,kpisRef,kpisQueue,d);};
   const [readiness,setReadiness]=useState([]);
   const readinessRef=useRef([]);
   const readinessQueue=useRef(Promise.resolve());
