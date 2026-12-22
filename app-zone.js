@@ -9,38 +9,64 @@
 // ===========================================================================
 
 function newRoom(overrides){return Object.assign({id:uuid(),name:"",zone:""},overrides||{});}
+// Weeks of a KPI: its planned period, extended to every week with a typed quantity (before the
+// start or after the end) and, while the target is not reached, up to the current week — so a late
+// KPI can still be filled without moving its end date (which would rewrite the plan and hide the
+// delay). The planned curve stays on the KPI's own dates: 0 before, the full target after the end.
+var KPI_MAX_WEEKS=600;           // a mistyped year must not build 100 000 weeks
 function kpiWeeks(kpi){
-  if(!kpi.startDate||!kpi.endDate)return[];
-  var start=new Date(kpi.startDate);
-  var sdow=start.getDay();
-  var monday0=new Date(start);monday0.setDate(start.getDate()-(sdow===0?6:sdow-1));
-  var end=new Date(kpi.endDate);
-  var weeks=[];
-  var cur=new Date(monday0);
-  while(cur<=end){
-    var monday=new Date(cur);
-    var sunday=new Date(cur);sunday.setDate(sunday.getDate()+6);
-    weeks.push({monday:toISO(monday),sunday:toISO(sunday)});
-    cur.setDate(cur.getDate()+7);
-  }
-  var totalWeeks=weeks.length||1;
-  var target=Number(kpi.totalTarget)||0;
-  var cumActual=0;
-  var todayStr=today();
+  if(!isValidDate(kpi.startDate)||!isValidDate(kpi.endDate)||kpi.endDate<kpi.startDate)return[];
+  var m0=kpiMonday(kpi.startDate),mEnd=kpiMonday(kpi.endDate);
+  var n=kpiWeekGap(m0,mEnd)+1;
+  if(n>KPI_MAX_WEEKS)return[];
+  var wa=kpi.weeklyActuals||{},target=Number(kpi.totalTarget)||0,todayStr=today(),cur=kpiMonday(todayStr);
+  var typed=Object.keys(wa).filter(isValidDate).sort(),done=0,first=m0,last=mEnd;
+  typed.forEach(function(m){done+=Number(wa[m])||0;if(m<first)first=m;if(m>last)last=m;});
+  if(cur>last&&done<target-1e-6)last=cur;
+  if(kpiWeekGap(first,last)+1>KPI_MAX_WEEKS){first=m0;last=addCalDays(m0,7*(KPI_MAX_WEEKS-1));}
   // Split by zone: the planned total is the sum of each zone's own theoretical curve
   // (its own start / end, else the KPI's) — the same figure as the charts per zone.
   var planners=kpiParts(kpi).map(function(p){return kpiPartPlanner(kpi,p);});
-  return weeks.map(function(w,i){
-    var plannedCum=planners.length
-      ?Math.round(planners.reduce(function(s,f){return s+f(w.monday);},0))
-      :Math.round(target*(i+1)/totalWeeks);
-    var actualThis=Number((kpi.weeklyActuals||{})[w.monday])||0;
-    cumActual+=actualThis;
-    return{monday:w.monday,sunday:w.sunday,weekIndex:i,plannedCum:plannedCum,actualThis:actualThis,actualCum:cumActual,isPast:w.sunday<todayStr,isCurrent:w.monday<=todayStr&&todayStr<=w.sunday};
+  var dec=target<100?10:1,out=[],cumActual=0;          // small targets keep one decimal
+  for(var m=first,i=0;m<=last;m=addCalDays(m,7),i++){
+    var sunday=addCalDays(m,6);
+    var pl=planners.length?planners.reduce(function(s,f){return s+f(m);},0)
+      :target*Math.max(0,Math.min(n,kpiWeekGap(m0,m)+1))/n;
+    var actualThis=Number(wa[m])||0;
+    cumActual=Math.round((cumActual+actualThis)*1e6)/1e6;
+    out.push({monday:m,sunday:sunday,weekIndex:i,plannedCum:Math.round(pl*dec)/dec,actualThis:actualThis,actualCum:cumActual,
+      typed:wa[m]!==undefined,inPlan:m>=m0&&m<=mEnd,afterEnd:m>mEnd,isPast:sunday<todayStr,isCurrent:m<=todayStr&&todayStr<=sunday});
+  }
+  return out;
+}
+// Status and pace of a KPI, the ONE source for the card, the tiles and the curve.
+// Everything is measured at the end of the last COMPLETED week (ref): the week in progress is
+// neither "behind" nor a zero in the pace. avg = since the first production; last3 = the last
+// three completed weeks. A finish is the Monday of the week in which the target is reached.
+function kpiPace(kpi,weeks){
+  var target=Number(kpi.totalTarget)||0,ref=null,now=null,firstProd=null;
+  weeks.forEach(function(w){
+    if(w.isPast)ref=w;
+    if(w.isPast||w.isCurrent)now=w;
+    if(!firstProd&&w.actualThis>0)firstProd=w;
   });
+  var left=ref?Math.max(0,target-ref.actualCum):target;
+  function finish(rate){
+    if(!ref||!(rate>0))return null;
+    var k=Math.ceil(left/rate-1e-9);if(k>5200)return null;
+    var m=addCalDays(ref.monday,7*k);
+    return{index:ref.weekIndex+k,monday:m,late:m>kpi.endDate};
+  }
+  var avg=ref&&firstProd&&firstProd.weekIndex<=ref.weekIndex?ref.actualCum/(ref.weekIndex-firstProd.weekIndex+1):0;
+  var l3=weeks.filter(function(w){return w.isPast;}).slice(-3);
+  var last3=l3.length===3?l3.reduce(function(s,w){return s+w.actualThis;},0)/3:0;
+  var weeksLeft=weeks.filter(function(w){return w.inPlan&&!w.isPast;}).length;
+  var remaining=now?Math.max(0,target-now.actualCum):target;
+  return{ref:ref,now:now,target:target,remaining:remaining,avg:avg,last3:last3,avgFinish:finish(avg),last3Finish:finish(last3),
+    weeksLeft:weeksLeft,needed:remaining<=0?0:weeksLeft>0?left/weeksLeft:null,
+    behind:!!ref&&remaining>0&&ref.actualCum<ref.plannedCum-1e-6};
 }
 
-// ---- KPI breakdown by zone ------------------------------------------------
 // A KPI may be split into zones / areas, each with its own theoretical quantity
 // (kpi.parts [{id, name, target}]). The total target is then the sum of the zones,
 // and the weekly actuals are typed per zone (kpi.weeklyByPart {monday: {partId: qty}}).
@@ -51,8 +77,11 @@ function kpiParts(kpi){return Array.isArray(kpi&&kpi.parts)?kpi.parts:[];}
 function kpiNum(s){
   var t=String(s==null?"":s).trim().replace(/[\s\u00a0\u202f']/g,"");
   if(!t)return NaN;
-  // 4,719 / 4.719 / 12,345,678 → thousands separators (a quantity never has 3 decimals here)
-  if(/^-?\d{1,3}([.,]\d{3})+$/.test(t))return Number(t.replace(/[.,]/g,""));
+  // 4,719 / 4.719 / 12,345,678 → thousands separators; but 0.125 / 0,250 are decimals
+  if(/^-?[1-9]\d{0,2}([.,]\d{3})+$/.test(t))return Number(t.replace(/[.,]/g,""));
+  // both separators (1,234.56 or 1.234,56): the last one is the decimal sign
+  var c=t.lastIndexOf(","),p=t.lastIndexOf(".");
+  if(c>=0&&p>=0)return Number(c>p?t.replace(/\./g,"").replace(",","."):t.replace(/,/g,""));
   return Number(t.replace(",","."));
 }
 // "1 ⇥ 802" lines (Excel copy, or "Zone 1; 802", "A: 12,5") → [{name, target}]
@@ -173,9 +202,11 @@ function KpiZoneCurves({kpi,weeks}){
   var bp=kpi.weeklyByPart||{},wa=kpi.weeklyActuals||{};
   var todayStr=today();
   var curIdx=weeks.findIndex(function(w){return w.isCurrent;});
-  // last week with real data (past / current, or typed in the future)
-  var lastReal=-1;weeks.forEach(function(w,i){if(w.isPast||w.isCurrent||wa[w.monday]!==undefined)lastReal=i;});
-  var refIdx=curIdx>=0?curIdx:lastReal;
+  // last week with real data (completed, or typed: the week in progress only once typed)
+  var lastReal=-1;weeks.forEach(function(w,i){if(w.isPast||wa[w.monday]!==undefined)lastReal=i;});
+  // status measured at the end of the last completed week (see kpiPace)
+  var refIdx=-1;weeks.forEach(function(w,i){if(w.isPast)refIdx=i;});
+  var refLbl=refIdx>=0?"at "+fmtDate(weeks[refIdx].sunday):"";
   // per-zone series
   var zones=parts.map(function(p,i){
     var f=kpiPartPlanner(kpi,p),cum=0,theo=[],real=[];
@@ -185,8 +216,9 @@ function KpiZoneCurves({kpi,weeks}){
       real.push(j<=lastReal?cum:null);
     });
     var t=refIdx>=0?theo[refIdx]:0,r=refIdx>=0&&real[refIdx]!=null?real[refIdx]:0;
+    var done=lastReal>=0?real[lastReal]:0;
     return{p:p,color:kpiZoneColor(i),theo:theo,real:real,theoNow:t,realNow:r,gap:r-t,behind:r<t-1e-9,
-      pct:(Number(p.target)||0)>0?Math.round(r/Number(p.target)*100):null};
+      pct:(Number(p.target)||0)>0?Math.round(done/Number(p.target)*100):null};
   });
   // unallocated (weeks typed as a total before the split)
   var unal=[],uc=0;
@@ -238,7 +270,7 @@ function KpiZoneCurves({kpi,weeks}){
       <span style={{width:8}}/>
       {chip(!!pref.overlay,"Zone lines on total",function(){setPref({overlay:!pref.overlay});},"Draw each selected zone on the total chart")}
       {chip(!!pref.same,"Same scale",function(){setPref({same:!pref.same});},"Same vertical scale for every zone chart")}
-      {chip(!!pref.behind,"Behind only"+(nBehind?" ("+nBehind+")":""),function(){setPref({behind:!pref.behind});},"Only the zones whose real is below their theoretical this week")}
+      {chip(!!pref.behind,"Behind only"+(nBehind?" ("+nBehind+")":""),function(){setPref({behind:!pref.behind});},"Only the zones whose real is below their theoretical at the end of the last completed week")}
     </div>
     <div className="sched-noprint" style={{display:"flex",flexWrap:"wrap",gap:5,alignItems:"center",marginBottom:8}}>
       <span style={{fontSize:10,fontWeight:800,color:"#aaa",textTransform:"uppercase"}}>Zones</span>
@@ -248,7 +280,7 @@ function KpiZoneCurves({kpi,weeks}){
     <div style={{display:"flex",alignItems:"baseline",gap:12,flexWrap:"wrap",marginBottom:4}}>
       <b style={{fontSize:12}}>{allSel?"Total":"Total of "+shown.length+" zone"+(shown.length>1?"s":"")}{pref.behind?" behind":""}</b>
       <span style={{fontSize:11,color:"var(--ink-3)"}}>target {kpiFmt(totTarget)} {u}</span>
-      {refIdx>=0&&<span style={{fontSize:11}}>this week: theoretical <b>{kpiFmt(tNow)}</b> · real <b>{kpiFmt(rNow)}</b> · <b style={{color:rNow-tNow<0?"var(--red)":"var(--green)"}}>{(rNow-tNow>0?"+":"")+kpiFmt(rNow-tNow)}</b></span>}
+      {refIdx>=0&&<span style={{fontSize:11}}>{refLbl}: theoretical <b>{kpiFmt(tNow)}</b> · real <b>{kpiFmt(rNow)}</b> · <b style={{color:rNow-tNow<0?"var(--red)":"var(--green)"}}>{(rNow-tNow>0?"+":"")+kpiFmt(rNow-tNow)}</b></span>}
       {inclUnal&&<span style={{fontSize:11,color:"var(--ink-3)"}} title="Weeks typed as a total before the split by zone">incl. {kpiFmt(uc)} unallocated</span>}
       {!allSel&&hasUnal&&<span style={{fontSize:11,color:"var(--amber)"}} title="Weeks typed as a total before the split by zone cannot be counted in a selection of zones">{kpiFmt(uc)} unallocated not counted</span>}
     </div>
@@ -276,7 +308,7 @@ function KpiZoneCurves({kpi,weeks}){
             </div>
             <KpiLineChart weeks={weeks} series={ser} compact={true} height={150} unit={u} curIdx={curIdx} maxVal={pref.same?zoneMax:0}/>
             {refIdx>=0&&<div style={{fontSize:10,color:"var(--ink-3)",marginTop:3}}>
-              theo. {kpiFmt(z.theoNow)} · real {kpiFmt(z.realNow)} · <b style={{color:z.gap<0?"var(--red)":"var(--green)"}}>{(z.gap>0?"+":"")+kpiFmt(z.gap)}</b>
+              {refLbl}: theo. {kpiFmt(z.theoNow)} · real {kpiFmt(z.realNow)} · <b style={{color:z.gap<0?"var(--red)":"var(--green)"}}>{(z.gap>0?"+":"")+kpiFmt(z.gap)}</b>
             </div>}
           </div>;
         })}
@@ -1280,12 +1312,10 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
         ?<div className="empty"><div className="empty-txt">No KPIs tracked for {curZone} yet.</div></div>
         :zoneKpis.map(function(kpi){
           var weeks=kpiWeeks(kpi);
-          var lastWeek=weeks.length?weeks[weeks.length-1]:null;
-          var curWeek=weeks.find(function(w){return w.isCurrent;});
-          var latestDone=weeks.slice().reverse().find(function(w){return w.isPast||w.isCurrent;});
+          var pace=kpiPace(kpi,weeks),latestDone=pace.now;
           var pctDone=kpi.totalTarget>0&&latestDone?Math.min(100,Math.round(latestDone.actualCum/kpi.totalTarget*100)):0;
           var isOpen=expandedKpi===kpi.id;
-          var behindSchedule=latestDone&&latestDone.actualCum<latestDone.plannedCum;
+          var behindSchedule=pace.behind;
           return <div key={kpi.id} className="card" style={{marginBottom:10,padding:0,overflow:"hidden"}}>
             <div onClick={function(){setExpandedKpi(isOpen?null:kpi.id);}} style={{display:"flex",alignItems:"center",gap:16,padding:"12px 16px",cursor:"pointer",background:isOpen?"#fafaf8":"#fff",flexWrap:"wrap",boxShadow:"inset 3px 0 0 "+(pctDone>=100?"var(--green)":behindSchedule?"var(--red)":"var(--ink-4)")}}>
               <span style={{fontSize:11,color:"var(--ink-3)"}}>{isOpen?"▾":"▸"}</span>
@@ -1296,7 +1326,7 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
               <div className="meter" style={{width:140}}><i className={pctDone>=100?"good":behindSchedule?"bad":""} style={{width:pctDone+"%"}}/></div>
               <div style={{textAlign:"right",minWidth:110}}>
                 <div className="num" style={{fontSize:16,fontWeight:500,color:pctDone>=100?"var(--green)":behindSchedule?"var(--red)":"var(--ink)"}}>{pctDone}%</div>
-                <div style={{fontSize:11,color:behindSchedule?"var(--red)":"var(--ink-3)"}}>{behindSchedule?"Behind schedule":"On schedule"}</div>
+                <div style={{fontSize:11,color:behindSchedule?"var(--red)":"var(--ink-3)"}}>{!latestDone?"Not started":pctDone>=100?"Done":behindSchedule?"Behind schedule":"On schedule"}</div>
               </div>
             </div>
 
@@ -1318,11 +1348,11 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
                 </div>
                 <div style={{flex:1,minWidth:120}}>
                   <label style={{fontSize:11,fontWeight:700,color:"#888",textTransform:"uppercase"}}>Start</label>
-                  <input type="date" min="1990-01-01" max="2200-12-31" value={kpi.startDate||""} onChange={function(e){updateKpi(kpi.id,"startDate",e.target.value);}} style={{padding:"4px 8px",fontSize:12}}/>
+                  <DraftDateInput value={kpi.startDate||""} onCommit={function(v){if(v)updateKpi(kpi.id,"startDate",v);}} style={{padding:"4px 8px",fontSize:12}}/>
                 </div>
                 <div style={{flex:1,minWidth:120}}>
                   <label style={{fontSize:11,fontWeight:700,color:"#888",textTransform:"uppercase"}}>End</label>
-                  <input type="date" min="1990-01-01" max="2200-12-31" value={kpi.endDate||""} onChange={function(e){updateKpi(kpi.id,"endDate",e.target.value);}} style={{padding:"4px 8px",fontSize:12}}/>
+                  <DraftDateInput value={kpi.endDate||""} title="Late? Leave the planned end: weeks after it can still be filled below, and the delay stays visible" onCommit={function(v){if(v)updateKpi(kpi.id,"endDate",v);}} style={{padding:"4px 8px",fontSize:12}}/>
                 </div>
                 {!kpiParts(kpi).length&&<button className="btn btn-sm" title="Split this KPI into zones with their own theoretical quantity (paste from Excel or add zones one by one)" onClick={function(){setKpiSplit(kpi.id);setTimeout(function(){var el=document.getElementById("kpi-zones-"+kpi.id);if(el)el.scrollIntoView({behavior:"smooth",block:"center"});},60);}}>✂ Split by zone</button>}
                 <button className="btn btn-sm btn-danger" onClick={function(){delKpi(kpi.id);}}>Delete</button>
@@ -1334,21 +1364,9 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
 
               {(function(){
                 if(!latestDone)return null;
-                var elapsedWeeks=latestDone.weekIndex+1;
-                var remaining=Math.max(0,Number(kpi.totalTarget)-latestDone.actualCum);
-                var weeksLeftInPlan=weeks.length-elapsedWeeks;
-                var neededRate=weeksLeftInPlan>0?remaining/weeksLeftInPlan:(remaining>0?null:0);
-                var avgRate=elapsedWeeks>0?latestDone.actualCum/elapsedWeeks:0;
-                var projFinishLabel="—";
-                if(remaining<=0){projFinishLabel="Target already reached";}
-                else if(avgRate>0){
-                  var weeksToFinish=remaining/avgRate;
-                  var projDate=new Date(latestDone.monday);projDate.setDate(projDate.getDate()+Math.ceil(weeksToFinish)*7);
-                  projFinishLabel=fmtDate(toISO(projDate));
-                }else{
-                  projFinishLabel="No progress yet";
-                }
-                var isLateVsPlan=avgRate>0&&(function(){var d=new Date(latestDone.monday);d.setDate(d.getDate()+Math.ceil(remaining/avgRate)*7);return toISO(d)>kpi.endDate;})();
+                var remaining=pace.remaining,neededRate=pace.needed,avgRate=pace.avg,weeksLeftInPlan=pace.weeksLeft,fin=pace.avgFinish;
+                var projFinishLabel=remaining<=0?"Target already reached":fin?fmtDate(fin.monday):avgRate>0?"—":"No progress yet";
+                var isLateVsPlan=remaining>0&&!!fin&&fin.late;
                 return <div className="kpi-strip">
                   <div className={"kpi"+(remaining<=0?" good":"")}>
                     <div className="kpi-l">Remaining to do</div>
@@ -1357,13 +1375,14 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
                   <div className="kpi">
                     <div className="kpi-l">Current avg. pace</div>
                     <div className="kpi-v" style={{fontSize:17}}>{avgRate.toLocaleString(undefined,{maximumFractionDigits:1})}<small>{kpi.unit}/week</small></div>
+                    <div className="kpi-s" title="Completed weeks only, from the first week with production">since the first production{pace.last3>0?" · last 3 weeks "+kpiFmt(pace.last3):""}</div>
                   </div>
                   <div className={"kpi"+(weeksLeftInPlan<=0&&remaining>0?" bad":"")}>
                     <div className="kpi-l">Rate needed to finish on time</div>
                     <div className="kpi-v" style={{fontSize:17}}>{neededRate===null?"Plan end passed":remaining<=0?"Done":neededRate.toLocaleString(undefined,{maximumFractionDigits:1})}{neededRate!==null&&remaining>0&&<small>{kpi.unit}/week</small>}</div>
                   </div>
                   <div className={"kpi"+(isLateVsPlan?" bad":"")}>
-                    <div className="kpi-l">Projected finish (current pace)</div>
+                    <div className="kpi-l" title="Week in which the target is reached at the average pace">Projected finish (avg. pace)</div>
                     <div className="kpi-v" style={{fontSize:17}}>{projFinishLabel}</div>
                     {isLateVsPlan&&<div className="kpi-s" style={{color:"var(--red)"}}>After planned end</div>}
                   </div>
@@ -1376,10 +1395,10 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
                   <thead><tr><th>Week</th><th style={{textAlign:"right"}}>Planned cum.</th>{parts.map(function(p){return <th key={p.id} style={{textAlign:"right",whiteSpace:"nowrap"}} title={"Theoretical "+kpiFmt(p.target)+" "+(kpi.unit||"")}>{p.name}</th>;})}<th style={{textAlign:"right"}}>Actual this week</th><th style={{textAlign:"right"}}>Actual cum.</th><th style={{textAlign:"right"}}>Gap</th></tr></thead>
                   <tbody>
                     {weeks.map(function(w){
-                      var hasData=w.isPast||w.isCurrent||(kpi.weeklyActuals||{})[w.monday]!==undefined;
+                      var hasData=w.isPast||w.typed;
                       var gap=w.actualCum-w.plannedCum;
                       return <tr key={w.monday} style={{background:w.isCurrent?"#faf3e0":"#fff"}}>
-                        <td style={{whiteSpace:"nowrap"}}>{fmtDate(w.monday)}{w.isCurrent?" (current)":""}</td>
+                        <td style={{whiteSpace:"nowrap"}}>{fmtDate(w.monday)}{w.isCurrent?" (current)":""}{w.afterEnd&&<span style={{fontSize:10,color:"var(--red)",marginLeft:4}}>after planned end</span>}</td>
                         <td style={{textAlign:"right",color:"#888"}}>{w.plannedCum.toLocaleString()}</td>
                         {parts.map(function(p){var v=(bp[w.monday]||{})[p.id];return <td key={p.id} style={{textAlign:"right"}}>
                           <input type="text" inputMode="decimal" defaultValue={v==null?"":v} key={w.monday+p.id+"|"+(v==null?"":v)} onBlur={function(e){var nv=e.target.value.trim();if(nv===(v==null?"":String(v)))return;if(nv!==""&&isNaN(kpiNum(nv))){e.target.value=v==null?"":v;return;}setKpiWeekPart(kpi.id,w.monday,p.id,nv);}} onKeyDown={function(e){if(e.key==="Enter")e.target.blur();}} placeholder="0" style={{width:58,padding:"4px 4px",fontSize:11,textAlign:"right"}}/>
@@ -1387,10 +1406,10 @@ function ZoneView({tasks,saveTasks,rooms,saveRooms,zones,people,tags,memory,setM
                         <td style={{textAlign:"right"}}>
                           {parts.length&&(bp[w.monday]||(kpi.weeklyActuals||{})[w.monday]===undefined)
                             ?<b>{w.actualThis?kpiFmt(w.actualThis):""}</b>
-                            :<input type="number" value={(kpi.weeklyActuals||{})[w.monday]||""} title={parts.length?"Typed as a total before the breakdown by zone (unallocated)":""} onChange={function(e){setKpiWeekActual(kpi.id,w.monday,e.target.value);}} placeholder="0" style={{width:80,padding:"5px 5px",fontSize:11,textAlign:"right"}}/>}
+                            :<input type="number" value={w.typed?kpi.weeklyActuals[w.monday]:""} title={parts.length?"Typed as a total before the breakdown by zone (unallocated)":""} onChange={function(e){setKpiWeekActual(kpi.id,w.monday,e.target.value);}} placeholder="0" style={{width:80,padding:"5px 5px",fontSize:11,textAlign:"right"}}/>}
                         </td>
-                        <td style={{textAlign:"right",fontWeight:700,color:w.actualCum>=w.plannedCum?"#1e6b3a":"#b3302a"}}>{w.actualCum.toLocaleString()}</td>
-                        <td style={{textAlign:"right",fontWeight:700,color:!hasData?"#ccc":gap>=0?"#1e6b3a":"#b3302a"}}>{!hasData?"—":(gap>0?"+":"")+gap.toLocaleString()}</td>
+                        <td style={{textAlign:"right",fontWeight:700,color:!w.isPast?"var(--ink-3)":w.actualCum>=w.plannedCum?"#1e6b3a":"#b3302a"}}>{w.actualCum.toLocaleString()}</td>
+                        <td style={{textAlign:"right",fontWeight:700,color:!hasData||w.isCurrent?"#bbb":gap>=0?"#1e6b3a":"#b3302a"}}>{w.isCurrent?"in progress":!hasData?"—":(gap>0?"+":"")+kpiFmt(gap)}</td>
                       </tr>;
                     })}
                   </tbody>
