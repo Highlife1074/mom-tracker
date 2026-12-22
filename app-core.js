@@ -639,6 +639,7 @@ function mergeListChanges(base,next,remote){
         var inner=mergeListChanges(b[k],x[k],r[k]);
         u[k]=inner.noop?r[k]:inner.list;
       }else if(k==="weeklyActuals"||k==="weeklyByPart"||k==="planByWeek"){u[k]=mergeMapChanges(b[k],x[k],r[k]);kpiMaps=true;}
+      else if(k==="pctBy")u[k]=mergeMapChanges(b[k],x[k],r[k]);          // manpower: progress % typed per week
       else u[k]=x[k];
     });
     // KPI: a week typed by zone always totals its zones, whoever typed each of them.
@@ -5360,7 +5361,7 @@ function App(){
         {view==="inventory"&&<InventoryView items={invItems} saveItems={saveInvItems} pos={invPos} savePos={saveInvPos} dockets={invDockets} saveDockets={saveInvDockets} issues={invIssues} saveIssues={saveInvIssues} counts={invCounts} saveCounts={saveInvCounts} zones={zones} contractors={contractors} tasks={tasks} saveTasks={saveT} currentUser={currentUser} canEdit={!isReadOnly&&(isAppAdmin(currentUser)||!!(myAccess&&myAccess.inventoryEditor))}/>}
         {view==="concrete"&&<ConcreteView types={conTypes} saveTypes={saveConTypes} wbs={conWbs} saveWbs={saveConWbs} pours={conPours} savePours={saveConPours} cutoffs={conCutoffs} saveCutoffs={saveConCutoffs} schedules={schedules} zones={zones} currentUser={currentUser} canEdit={!isReadOnly&&(isAppAdmin(currentUser)||!!(myAccess&&myAccess.concreteEditor))}/>}
         {view==="kpis"&&<KpisView kpis={kpis} zones={zones} onOpen={function(k){kpiOpenInZone(k,setView);}}/>}
-        {view==="manpower"&&<ManpowerView weeks={manpower} saveWeeks={saveManpower} plan={mpPlan} savePlan={saveMpPlan} meta={mpMeta} saveMeta={saveMpMeta} isAdmin={isAppAdmin(currentUser)} contractors={contractors} currentUser={currentUser} canEdit={!isReadOnly&&(isAppAdmin(currentUser)||!!(myAccess&&myAccess.manpowerEditor))}/>}
+        {view==="manpower"&&<ManpowerView kpis={kpis} conWbs={conWbs} conPours={conPours} steelWbs={steelWbs} steelPeriods={steelPeriods} weeks={manpower} saveWeeks={saveManpower} plan={mpPlan} savePlan={saveMpPlan} meta={mpMeta} saveMeta={saveMpMeta} isAdmin={isAppAdmin(currentUser)} contractors={contractors} currentUser={currentUser} canEdit={!isReadOnly&&(isAppAdmin(currentUser)||!!(myAccess&&myAccess.manpowerEditor))}/>}
         {view==="submissions"&&<ClientSubmissionsView tasks={tasks} tenders={tenders} contractors={contractors} packages={packages} people={people} saveTasks={saveT} onNavTender={navToTender} memory={memoryFor("submissions")} setMemory={function(p){setMemoryFor("submissions",p);}}/>}
     {view==="dashboard"&&<DashboardView tasks={tasks} trackers={trackers} people={people} tenders={tenders} contractors={contractors} packages={packages} tags={tags} tagrules={tagrules} pkgrules={pkgrules} onJumpOwner={function(name){setJumpOwner(name);setView("global");}} onNavTender={navToTender} kpis={kpis} onOpenKpi={function(k){kpiOpenInZone(k,setView);}} onAllKpis={function(){setView("kpis");}} memory={memoryFor("dashboard")} setMemory={function(p){setMemoryFor("dashboard",p);}}/>}
     {view==="notes"&&<NotesView notes={notes} saveNotes={saveNotes} tasks={tasks} saveTasks={saveT} people={people} zones={zones} packages={packages} tenders={tenders} tags={tags} peopleEmails={peopleEmails} onNavTender={navToTender} memory={memoryFor("notes")} setMemory={function(p){setMemoryFor("notes",p);}}/>}

@@ -171,6 +171,9 @@ function mpModel(plan,weeks,opt){
   Object.keys(entries).forEach(function(w){set[w]=1;});
   var bgtW=opt.bgt||null;
   if(bgtW)Object.keys(bgtW).forEach(function(w){set[w]=1;});
+  // opt.org = the original plan (mpPlanHours): hours per week and per WBS
+  var orgH=opt.org||null;
+  if(orgH)Object.keys(orgH.w).forEach(function(w){set[w]=1;});
   var all=Object.keys(set).sort();
   var cutoff="";all.forEach(function(w){var e=entries[w];if(e&&(e.real||[]).length)cutoff=w;});
   if(opt.cutoff!==undefined)cutoff=opt.cutoff;     // a filtered view keeps the cut-off of the whole project
@@ -183,7 +186,7 @@ function mpModel(plan,weeks,opt){
   var acts={};
   function A(name){
     var k=mpActKey(name)||"(no activity)";
-    return acts[k]||(acts[k]={key:k,name:String(name||"").trim()||"(no activity)",budget:0,budgetToDate:0,real:0,weeks:{},byCompany:{},bySrc:{}});
+    return acts[k]||(acts[k]={key:k,name:String(name||"").trim()||"(no activity)",budget:0,budgetToDate:0,real:0,weeks:{},byCompany:{},bySrc:{},planW:{},org:0,orgToDate:0});
   }
   // File activities (name in the imported file): real only, with the WBS they were matched to.
   var srcs={};
@@ -191,7 +194,7 @@ function mpModel(plan,weeks,opt){
     var k=mpActKey(name)||"(not imported)";
     return srcs[k]||(srcs[k]={key:k,name:String(name||"").trim()||"(not imported)",real:0,weeks:{},byWbs:{}});
   }
-  var rows=[],cB=0,cR=0,cBd=0,peak=0,peakWeek="",cG=0,cGd=0,cBp=0,miss=[];
+  var rows=[],cB=0,cR=0,cBd=0,peak=0,peakWeek="",cG=0,cGd=0,cBp=0,miss=[],cO=0,cOd=0;
   all.forEach(function(w){
     var e=entries[w]||null,covered=false,workers=0,budget=0;
     var hasR=!!(e&&((e.real||[]).length||e._had));
@@ -201,7 +204,7 @@ function mpModel(plan,weeks,opt){
       var n=mpLineWorkers(l,w);if(!n&&!(w>=l.start&&w<=l.end))return;
       covered=true;workers+=n;var h=n*mpLineHpw(l);budget+=h;
       if(l.company){var c=C(l.company);c.budget+=h;if(toCmp)c.budgetToDate+=h;}
-      if(l.label){var a=A(l.label);a.budget+=h;if(toCmp)a.budgetToDate+=h;}
+      if(l.label){var a=A(l.label);a.budget+=h;a.planW[w]=(a.planW[w]||0)+h;if(toCmp)a.budgetToDate+=h;}
     });
     var src=covered?"plan":"";
     if(!covered&&e&&mpHas(e.approved)){budget=Number(e.approved);src="manual";}
@@ -217,11 +220,13 @@ function mpModel(plan,weeks,opt){
     cB+=budget;if(hasR)cR+=real;
     var toDate=!!cutoff&&w<=cutoff;if(toCmp)cBd+=budget;if(toDate)cBp+=budget;
     var bgt=bgtW?(bgtW[w]||0):0;cG+=bgt;if(toCmp)cGd+=bgt;
+    var org=orgH?(orgH.w[w]||0):0;cO+=org;if(toCmp)cOd+=org;
+    if(orgH&&org)Object.keys(orgH.acts).forEach(function(k){var h=orgH.acts[k][w];if(h&&acts[k]){acts[k].org+=h;if(toCmp)acts[k].orgToDate+=h;}});
     var missing=toDate&&!hasR&&(budget>0||bgt>0);if(missing)miss.push(w);
     if(workers>peak){peak=workers;peakWeek=w;}
     rows.push({week:w,entry:e,workers:workers,budget:budget,src:src,real:real,hasR:hasR,toDate:toDate,toCmp:toCmp,missing:missing,
       diff:hasR?budget-real:null,pct:hasR&&budget?Math.round((budget-real)/budget*100):null,cumB:cB,cumR:cR,cumBd:cBd,
-      bgt:bgt,cumG:cG,cumGd:cGd});
+      bgt:bgt,cumG:cG,cumGd:cGd,org:org,cumO:cO});
   });
   // months: each week split over its working days
   var mon={};
@@ -245,6 +250,7 @@ function mpModel(plan,weeks,opt){
   var pw=rows.filter(function(r){return r.src==="plan";});      // the weeks the plan covers (the budget may run longer)
   tot.planStart=pw.length?pw[0].week:"";tot.planEnd=pw.length?pw[pw.length-1].week:"";tot.planWeeks=pw.length;
   // € budget: total, to date, variances of the real against it
+  tot.hasOrg=!!orgH&&cO>0;tot.org=cO;tot.orgToDate=cOd;tot.orgDiff=tot.hasOrg&&cutoff?cOd-cR:null;
   tot.hasBgt=!!bgtW&&cG>0;tot.bgt=cG;tot.bgtToDate=cGd;
   tot.bgtDiff=tot.hasBgt&&cutoff?cGd-cR:null;tot.bgtPct=tot.bgtDiff!==null&&cGd?Math.round(tot.bgtDiff/cGd*100):null;
   tot.eacBgtDiff=tot.hasBgt?cG-tot.eac:null;
@@ -312,7 +318,7 @@ function mpFilter(plan,weeks,fWbs,fSrc){
 }
 
 // ---------------------------------------------------------------- view
-function ManpowerView({weeks,saveWeeks,plan,savePlan,meta,saveMeta,isAdmin,contractors,canEdit,currentUser}){
+function ManpowerView({kpis,conWbs,conPours,steelWbs,steelPeriods,weeks,saveWeeks,plan,savePlan,meta,saveMeta,isAdmin,contractors,canEdit,currentUser}){
   weeks=weeks||[];plan=plan||[];meta=meta||[];saveMeta=saveMeta||function(){};
   const [tab,setTab]=useState(plan.length||weeks.length?"overview":"plan");
   const [edit,setEdit]=useState(null);       // week entry being edited
@@ -321,13 +327,17 @@ function ManpowerView({weeks,saveWeeks,plan,savePlan,meta,saveMeta,isAdmin,contr
   const [fSrc,setFSrc]=useState("");         // filter: activity name in the imported file
   var can=canEdit&&!window._ppReadOnly;
   var bRec=mpBudgetRec(meta);
-  var M0=mpModel(plan,weeks,{bgt:bRec?mpBudgetWeeks(bRec):null});
+  var base=mpPlanBase(meta,plan),src={kpis:kpis||[],conWbs:conWbs||[],conPours:conPours||[],steelWbs:steelWbs||[],steelPeriods:steelPeriods||[]};
+  var M0=mpModel(plan,weeks,{bgt:bRec?mpBudgetWeeks(bRec):null,org:base?mpPlanHours(base.lines):null});
   var filtered=!!(fWbs||fSrc);
   var F=mpFilter(plan,weeks,fWbs,fSrc);
   // the € budget is the whole project's: a filtered view compares real to planned only
   // a WBS filter keeps the budget lines of that WBS, when there are some
   var fBgt=fWbs&&!fSrc&&bRec&&mpBudgetAmount(bRec,fWbs)>0?mpBudgetWeeks(bRec,fWbs):null;
-  var M=filtered?mpModel(F.plan,F.weeks,{cutoff:M0.tot.cutoff,bgt:fBgt}):M0;
+  var M=filtered?mpModel(F.plan,F.weeks,{cutoff:M0.tot.cutoff,bgt:fBgt,org:base?mpPlanHours(mpFilter(base.lines,weeks,fWbs,fSrc).plan):null}):M0;
+  // productivity (earned hours, yield, forecast): per WBS, so not for a filter on a file activity
+  var P0=mpProd(M0,meta,bRec,src),P=filtered?(fSrc?null:mpProd(M,meta,bRec,src)):P0;
+  mpApplyForecast(M0,P0);if(filtered)mpApplyForecast(M,P);
   // ---- planned = real on the past (admin), with undo
   var planAlign=meta.find(function(x){return x&&x.kind==="planAlign";})||null;
   function alignPlanOnReal(){
@@ -344,7 +354,14 @@ function ManpowerView({weeks,saveWeeks,plan,savePlan,meta,saveMeta,isAdmin,contr
       "“Undo” in the Plan tab puts the plan back as it was."))return;
     savePlan(r.plan);
     var rec={id:"planAlign",kind:"planAlign",cutoff:co,prev:r.prev,created:r.created,at:today(),by:currentUser||""};
-    _invUpsert(meta,saveMeta,rec);
+    // the plan as it was is kept once, as the original plan: the variance against it stays visible
+    var keep=meta.some(function(x){return x&&x.kind==="planBase";})?[]:[mpMakePlanBase(base?base.lines:plan,true)];
+    saveMeta(keep.concat([rec],meta.filter(function(x){return x.id!=="planAlign";})));
+  }
+  function keepOriginal(){
+    if(!isAdmin||blockIfReadOnly())return;
+    if(base&&!safeConfirm("Replace the original plan ("+(base.recovered?"recovered from before the alignment of ":"kept on ")+fmtDate(base.at)+", "+invFmt(M0.tot.org,0)+" h) by today's plan ("+invFmt(M0.tot.budget,0)+" h)?\nThe variance against the original plan starts again from today's plan."))return;
+    saveMeta([mpMakePlanBase(plan)].concat(meta.filter(function(x){return x.kind!=="planBase";})));
   }
   function undoPlanAlign(){
     if(!isAdmin||blockIfReadOnly()||!planAlign)return;
@@ -413,6 +430,11 @@ function ManpowerView({weeks,saveWeeks,plan,savePlan,meta,saveMeta,isAdmin,contr
     });
     rows.push([]);rows.push(["Activity","","","Planned h","Planned to date h","Real h","Variance h (vs planned to date)"]);
     M.activities.forEach(function(a){rows.push([a.name,"","",Math.round(a.budget),Math.round(a.budgetToDate),a.real,Math.round(a.budgetToDate-a.real)]);});
+    if(P&&P.nLinked){
+      rows.push([]);rows.push(["Productivity","Measured by","Progress to","Budget h","Progress %","Spent h","Earned h","Gain (+) / loss (-) h","Quantity done","Total quantity","Unit","h/unit budget","h/unit real","Forecast h","Finish"]);
+      var rd=function(v,d){return v===undefined||v===null?"":Math.round(v*d)/d;};
+      P.rows.filter(function(r){return r.linked;}).forEach(function(r){rows.push([r.name,MP_SRC[r.link.src],r.asOf||"",rd(r.bh,1),rd(r.pct,10),rd(r.asOf?r.spentAt:r.spent,1),rd(r.earned,1),rd(r.gain,1),rd(r.qty,100),rd(r.target,100),r.unit||"",rd(r.rateB,1000),rd(r.rateR,1000),rd(r.eac,1),r.finish||""]);});
+    }
     if(M.srcs.some(function(x){return x.key!=="(not imported)";})){
       rows.push([]);rows.push(["File activity","WBS (webapp)","","","","Real h"]);
       M.srcs.forEach(function(x){Object.keys(x.byWbs).forEach(function(wn){rows.push([x.name,wn,"","","",x.byWbs[wn]]);});});
@@ -425,7 +447,7 @@ function ManpowerView({weeks,saveWeeks,plan,savePlan,meta,saveMeta,isAdmin,contr
     a.download="manpower_"+(filtered?mpActKey(fWbs||fSrc).replace(/ /g,"_").slice(0,40)+"_":"")+today()+".csv";document.body.appendChild(a);a.click();a.remove();
   }
 
-  var TABS=[["overview","📊 Overview"],["plan","🧮 Plan"],["weeks","🗓 Weeks"],["months","📅 Months"],["companies","🏢 Companies"],["activities","🛠 Activities"]];
+  var TABS=[["overview","📊 Overview"],["plan","🧮 Plan"],["weeks","🗓 Weeks"],["months","📅 Months"],["companies","🏢 Companies"],["activities","🛠 Activities"],["prod","⚙ Productivity"]];
   var empty=!plan.length&&!weeks.length;
   return <div>
     <div className="page-hdr">
@@ -435,7 +457,7 @@ function ManpowerView({weeks,saveWeeks,plan,savePlan,meta,saveMeta,isAdmin,contr
       </div>
       <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
         {!can&&<span className="pill" style={{background:"#eceae3",color:"#555"}}>👁 read only{canEdit?"":" — ask the admin for “Manpower editor”"}</span>}
-        {!empty&&<button className="btn btn-sm" onClick={function(){mpOpenReport(M,bRec,notes,filterLabel,fBgt?fWbs:"",mpHyp(meta));}} title="Printable report of the hours: budget, planned, real, months, weeks, activities, notes">Report</button>}
+        {!empty&&<button className="btn btn-sm" onClick={function(){mpOpenReport(M,bRec,notes,filterLabel,fBgt?fWbs:"",mpHyp(meta),P);}} title="Printable report of the hours: budget, planned, real, months, weeks, activities, notes">Report</button>}
         {!empty&&<button className="btn btn-sm" onClick={exportCsv} title="Weeks and months, budget, planned, real and variances, one column per company (Excel opens it)">⬇ CSV</button>}
         {can&&<button className="btn btn-sm" onClick={function(){setImporting(true);}} title="Real hours from an Excel or CSV file: weeks as numbers or dates, activities matched to the webapp's">⬆ Import Excel</button>}
         {can&&<button className="btn btn-pri btn-sm" onClick={openNew} title="Real hours of a week, by company">＋ Real hours</button>}
@@ -457,17 +479,18 @@ function ManpowerView({weeks,saveWeeks,plan,savePlan,meta,saveMeta,isAdmin,contr
     {empty&&tab!=="plan"&&tab!=="overview"&&<div className="empty"><div className="empty-ico">👷</div>
       <div className="empty-txt">Nothing yet. Start with the plan: one line per trade or team, the number of workers and the weeks. The budget in hours follows.</div>
       {can&&<div style={{marginTop:12}}><button className="btn btn-pri" onClick={function(){setTab("plan");}}>Go to the plan</button></div>}</div>}
-    {(tab==="overview"&&(!empty||bRec||isAdmin))&&<MpOverview M={M} M0={M0} filtered={filtered} fWbs={fWbs} knownActs={knownActs} onOpenWeek={openWeek} onAlignPlan={alignPlanOnReal} bRec={bRec} meta={meta} saveMeta={saveMeta}
+    {(tab==="overview"&&(!empty||bRec||isAdmin))&&<MpOverview M={M} M0={M0} P={P} onProd={function(){setTab("prod");}} filtered={filtered} fWbs={fWbs} knownActs={knownActs} onOpenWeek={openWeek} onAlignPlan={alignPlanOnReal} bRec={bRec} meta={meta} saveMeta={saveMeta}
       notes={notes} isAdmin={!!isAdmin&&!window._ppReadOnly} can={can} currentUser={currentUser}/>}
     {filtered&&tab!=="plan"&&!empty&&<div style={{fontSize:11.5,color:"#6f6b62",background:"#faf3e0",border:"1px solid #f0e2b8",borderRadius:8,padding:"5px 10px",marginBottom:10}}>
       Filtered on {fWbs?<b>WBS “{fWbs}”</b>:null}{fWbs&&fSrc?" · ":""}{fSrc?<b>file activity “{fSrc}”</b>:null} — real hours of these lines only; planned = the plan lines of {fWbs?"this WBS":"the WBS these hours are matched to"}{fSrc?" (shared with the other file activities matched to the same WBS)":""}.</div>}
     {tab!=="plan"&&!empty&&<MpMissing t={M0.tot} onOpen={openWeek} can={can}/>}
     {tab==="plan"&&<MpPlan plan={plan} savePlan={savePlan} M={M0} can={can} known={known} isAdmin={!!isAdmin&&!window._ppReadOnly}
-      onAlign={alignPlanOnReal} onUndoAlign={planAlign?undoPlanAlign:null} planAlign={planAlign}/>}
+      onAlign={alignPlanOnReal} onUndoAlign={planAlign?undoPlanAlign:null} planAlign={planAlign} base={base} onKeep={keepOriginal}/>}
     {!empty&&tab==="weeks"&&<MpWeeks M={M} onOpen={openWeek} can={can}/>}
     {!empty&&tab==="months"&&<MpMonths M={M}/>}
     {!empty&&tab==="companies"&&<MpCompanies M={M}/>}
     {!empty&&tab==="activities"&&<MpActivities M={M} onPick={function(k,v){if(k==="wbs"){setFWbs(v);setFSrc("");}else setFSrc(v);}}/>}
+    {!empty&&tab==="prod"&&<MpProductivity M={M} P={P} src={src} meta={meta} saveMeta={saveMeta} can={can||(!!isAdmin&&!window._ppReadOnly)} isAdmin={!!isAdmin} onPick={function(k,v){setFWbs(v);setFSrc("");}}/>}
     {empty&&tab==="overview"&&!bRec&&!isAdmin&&<div className="empty"><div className="empty-ico">👷</div>
       <div className="empty-txt">Nothing yet. Start with the plan: one line per trade or team, the number of workers and the weeks.</div></div>}
     {importing&&<MpImportModal weeks={weeks} saveWeeks={saveWeeks} plan={plan} savePlan={savePlan} knownActs={knownActs} currentUser={currentUser} onClose={function(){setImporting(false);}}/>}
@@ -546,10 +569,10 @@ function MpMonthsField({ml,hyp,meta,saveMeta,can,w}){
 function MpBig(p){
   var mm=p.value!==null&&p.value!==undefined?mpMMTxt(p.value,p.hyp):"";
   var sub=mm||p.sub?<>{mm&&<b style={{color:"var(--brand-ink,#173b63)"}}>{mm}</b>}{mm&&p.sub?<br/>:null}{p.sub}</>:null;
-  return <InvBig label={p.label} value={p.value} unit={p.unit} colour={p.colour} bg={p.bg} sub={sub}/>;
+  return <InvBig label={p.label} value={p.unit==="h"&&mpHas(p.value)?Math.round(p.value):p.value} unit={p.unit} colour={p.colour} bg={p.bg} sub={sub}/>;
 }
 function MpManMonths({t,hyp,rate,bRec,meta,saveMeta,can}){
-  const [open,setOpen]=useState(function(){try{return localStorage.getItem("pp_mp_mmopen")!=="0";}catch(e){return true;}});
+  const [open,setOpen]=useState(function(){try{return localStorage.getItem("pp_mp_mmopen")==="1";}catch(e){return false;}});
   function toggle(){var v=!open;setOpen(v);try{localStorage.setItem("pp_mp_mmopen",v?"1":"0");}catch(e){}}
   var r8=rate||hyp.rate||0,ro=!can||window._ppReadOnly;
   function save(k,v){mpSaveHyp(meta,saveMeta,k,v);}
@@ -563,7 +586,7 @@ function MpManMonths({t,hyp,rate,bRec,meta,saveMeta,can}){
     ["⏳ Remaining to spend",t.hasBgt?t.bgt-t.real:null,"budget − spent to date — the men left come from here",true,t.hasBgt],
     ["📋 Planned to spend",t.remaining,t.hasBgt?"plan after the cut-off, for comparison":"plan after the cut-off — no budget: the men left come from here",true,!t.hasBgt],
     ["Spent to date",t.real,t.cutoff?"real hours up to W"+mpIsoWeek(t.cutoff):"no real hours yet"],
-    ["Forecast at completion",t.eac,"spent + planned to spend"],
+    ["Forecast at completion",t.eac,mpEacNote(t)],
     ["Budget",t.hasBgt?t.bgt:null,"budget hours, whole duration"]];
   var R={textAlign:"right",fontFamily:"var(--font-mono)"};
   return <div className="card" style={{marginBottom:14}}>
@@ -599,14 +622,19 @@ function MpManMonths({t,hyp,rate,bRec,meta,saveMeta,can}){
     {open&&!ml.months&&<div style={{fontSize:11,color:"#b35c00",marginTop:6}}>Type the remaining months (no budget end date to work them out).</div>}
   </div>;
 }
-function MpOverview({M,M0,filtered,fWbs,knownActs,onOpenWeek,onAlignPlan,bRec,meta,saveMeta,notes,isAdmin,can,currentUser}){
-  const [mode,setMode]=useState("cumul");
+function MpOverview({M,M0,P,onProd,filtered,fWbs,knownActs,onOpenWeek,onAlignPlan,bRec,meta,saveMeta,notes,isAdmin,can,currentUser}){
+  function lsOn(k){try{return localStorage.getItem(k)==="1";}catch(e){return false;}}
+  function flip(k,v,set){set(!v);try{localStorage.setItem(k,v?"0":"1");}catch(e){}}
+  const [more,setMore]=useState(function(){return lsOn("pp_mp_tiles");});
+  const [bLines,setBLines]=useState(function(){return lsOn("pp_mp_blines");});
   const [editB,setEditB]=useState(null);
   var t=M.tot,rate=mpBudgetRate(bRec);
   var hyp=mpHyp(meta);
-  var worst=M.rows.filter(function(r){return r.hasR&&r.diff!==null;}).slice().sort(function(a,b){return Math.abs(b.diff)-Math.abs(a.diff);}).slice(0,5);
+  var worst=M.rows.filter(function(r){return r.hasR&&r.diff!==null;}).map(function(r){var ref=t.hasOrg?r.org:r.budget;return {r:r,ref:ref,d:ref-r.real,pct:ref?Math.round((ref-r.real)/ref*100):null};})
+    .filter(function(x){return Math.abs(x.d)>=.5;}).sort(function(a,b){return Math.abs(b.d)-Math.abs(a.d);}).slice(0,5);
   function eur(h){return rate&&h!==null&&isFinite(h)?invFmt(h*rate,0)+" €":"";}
-  var hasB=t.hasBgt;
+  var hasB=t.hasBgt,ml=mpMenLeft(t,hyp,bRec),rts=hasB?t.bgt-t.real:t.remaining;
+  var vMain=!t.cutoff?null:t.hasOrg?t.orgDiff:t.diff;
   // ---- budget (admin only)
   function saveBudget(b){
     if(!isAdmin){safeAlert("Only the admin may change the budget.");return;}
@@ -661,27 +689,34 @@ function MpOverview({M,M0,filtered,fWbs,knownActs,onOpenWeek,onAlignPlan,bRec,me
   }
   var nAligned=bRec?Object.keys(bRec.byWeek||{}).length:0;
   return <div>
-    <div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:14}}>
-      <MpBig hyp={hyp} label="Budget · whole duration" value={hasB?t.bgt:null} unit="h" colour={MP_COL_BGT} sub={hasB?(bRec?invFmt(mpBudgetAmount(bRec,filtered?fWbs:""),0)+" € net"+(mpBudgetAmount(bRec,filtered?fWbs:"","awarded")?" (awarded "+invFmt(mpBudgetAmount(bRec,filtered?fWbs:"","awarded"),0)+" € deducted)":"")+" · "+invFmt(rate,2)+" €/h"+(filtered?" · budget lines of this WBS":""):""):filtered&&bRec?"no budget line for this filter":"not set"+(isAdmin?" — set it below":" (admin)")}/>
+    <div className="mp-tiles" style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:6}}>
+      <MpBig hyp={hyp} label="Budget" value={hasB?t.bgt:null} unit="h" colour={MP_COL_BGT} sub={hasB?(bRec?invFmt(mpBudgetAmount(bRec,filtered?fWbs:""),0)+" € net"+(mpBudgetAmount(bRec,filtered?fWbs:"","awarded")?" (awarded "+invFmt(mpBudgetAmount(bRec,filtered?fWbs:"","awarded"),0)+" € deducted)":"")+" · "+invFmt(rate,2)+" €/h"+(filtered?" · budget lines of this WBS":""):""):filtered&&bRec?"no budget line for this filter":"not set"+(isAdmin?" — set it below":" (admin)")}/>
+      <MpBig hyp={hyp} label="Spent to date" value={t.real} unit="h" colour={MP_COL_REAL} sub={<>{t.cutoff?"to W"+mpIsoWeek(t.cutoff):"no real hours yet"}{hasB&&t.bgt?" · "+Math.round(t.real/t.bgt*100)+" % of the budget":""}
+        {vMain!==null&&<div><b style={{color:mpVarCol(vMain)}}>{mpSigned(vMain)} h</b> vs {t.hasOrg?"original plan":"planned"} to date</div>}</>}/>
+      <div onClick={onProd} role="button" title="Open the Productivity tab" style={{flex:"1 1 190px",display:"flex",cursor:"pointer"}}><InvBig label="⚙ Hours gained / lost" value={P&&P.gain!==null?Math.round(P.gain):null} unit="h" colour={P&&P.gain!==null?mpVarCol(P.gain):null}
+        sub={P&&P.nYield?<>earned {mpFmtH(P.earned)} − spent {mpFmtH(P.spent)} h<div>{P.nYield} of {P.n} WBS measured{P.cov!==null?" · "+Math.round(P.cov)+" % of the hours":""}</div></>:<span style={{color:"var(--blue)"}}>{filtered&&!P?"filter on a WBS":"link the WBS to their progress ›"}</span>}/></div>
+      <div style={{flex:"1 1 210px",display:"flex"}}><MpBig hyp={hyp} label="⏳ Remaining to spend" value={rts} unit="h" colour={MP_COL_BGT} bg="var(--gold-soft)"
+        sub={<>{hasB?"budget − spent":"no budget: planned to spend"}<div style={{marginTop:2}}>👷 <b style={{fontSize:14,color:"var(--brand-ink,#173b63)"}}>{ml.men===null?"—":invFmt(ml.men,1)} men</b> over <MpMonthsField ml={ml} hyp={hyp} meta={meta} saveMeta={saveMeta} can={can||isAdmin} w={48}/></div></>}/></div>
+      <MpBig hyp={hyp} label="Forecast" value={t.eac} unit="h" colour={mpVarCol(hasB?t.eacBgtDiff:t.eacDiff)} sub={<><b style={{color:mpVarCol(hasB?t.eacBgtDiff:t.eacDiff)}}>{mpSigned(hasB?t.eacBgtDiff:t.eacDiff)} h</b> vs {hasB?"budget":"planned"}{rate&&hasB?" ("+eur(t.eacBgtDiff)+")":""}
+        <div title={mpEacNote(t)}>{t.byYield?"at the real yield":"spent + plan"}</div>{P&&P.finish&&<div>end {mpFinTxt(P.finish)}{t.byYield&&mpFinDelay(P.finish,P.planEnd)!==null?" · "+mpDelayTxt(mpFinDelay(P.finish,P.planEnd)):""}</div>}</>}/>
+    </div>
+    <div style={{marginBottom:12}}><button type="button" onClick={function(){flip("pp_mp_tiles",more,setMore);}} style={{background:"none",border:"none",cursor:"pointer",fontFamily:"inherit",fontSize:12,color:"var(--brand-ink,#173b63)",fontWeight:600,padding:"2px 0"}}>{more?"▾ Hide the other figures":"▸ All the figures"}</button></div>
+    {more&&<div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(230px,1fr))",gap:10,marginBottom:14}}>
       <MpBig hyp={hyp} label="Budget to date" value={hasB&&t.cutoff?t.bgtToDate:null} unit="h" colour={MP_COL_BGT} sub={hasB&&t.cutoff?"to W"+mpIsoWeek(t.cutoff)+mpMissTxt(t)+(rate?" · "+eur(t.bgtToDate):""):""}/>
       <MpBig hyp={hyp} label="Planned · whole duration" value={t.budget} unit="h" colour={MP_COL_BUDGET} sub={t.planStart?fmtDate(t.planStart)+" → "+fmtDate(addCalDays(t.planEnd,6))+" · "+t.planWeeks+" weeks":""}/>
       <MpBig hyp={hyp} label="Planned to date" value={t.cutoff?t.budgetToDate:null} unit="h" colour={MP_COL_BUDGET} sub={t.cutoff?"to W"+mpIsoWeek(t.cutoff)+mpMissTxt(t):"no real hours yet"}/>
-      <MpBig hyp={hyp} label="Spent to date" value={t.real} unit="h" colour={MP_COL_REAL} sub={rate&&t.real?eur(t.real)+" at "+invFmt(rate,2)+" €/h":""}/>
-      {/* Remaining to spend = budget − spent (no budget: the plan after the cut-off); planned to spend = plan after the cut-off */}
-      {(function(){var ml=mpMenLeft(t,hyp,bRec),rts=hasB?t.bgt-t.real:t.remaining;
-        return <>
-          <div style={{flex:"1 1 200px",display:"flex"}}><MpBig hyp={hyp} label="⏳ Remaining to spend" value={rts} unit="h" colour={MP_COL_BGT} bg="var(--gold-soft)"
-            sub={(hasB?"budget − spent to date":"no budget: planned to spend")+(rate?" · "+eur(rts):"")}/></div>
-          <MpBig hyp={hyp} label="📋 Planned to spend" value={t.remaining} unit="h" colour={MP_COL_BUDGET}
-            sub={(t.cutoff?"plan after W"+mpIsoWeek(t.cutoff):"whole plan")+(hasB?" · "+mpSigned(rts-t.remaining)+" h vs remaining to spend":"")}/>
-          <div style={{flex:"1 1 220px",display:"flex"}}><InvBig label="👷 Average men left" value={ml.men} unit="men" colour="var(--brand-ink,#173b63)" bg="var(--gold-soft)"
-            sub={<>{invFmt(mpMM(ml.src,hyp),1)} man-months left ÷ <MpMonthsField ml={ml} hyp={hyp} meta={meta} saveMeta={saveMeta} can={can||isAdmin} w={48}/>
-              {ml.bLeft!==null&&ml.menP!==null?<div>planned: {invFmt(ml.menP,1)} men</div>:null}</>}/></div>
-        </>;})()}
+      <MpBig hyp={hyp} label="📋 Planned to spend" value={t.remaining} unit="h" colour={MP_COL_BUDGET}
+        sub={(t.cutoff?"plan after W"+mpIsoWeek(t.cutoff):"whole plan")+(hasB?" · "+mpSigned(rts-t.remaining)+" h vs remaining to spend":"")}/>
+      {t.hasOrg&&<MpBig hyp={hyp} label="Original plan · whole duration" value={t.org} unit="h" colour={MP_COL_ORG} sub={mpSigned(t.org-t.budget)+" h vs today's plan"}/>}
+      {t.hasOrg&&<MpBig hyp={hyp} label="Variance vs original plan" value={t.orgDiff} unit="h" colour={t.orgDiff===null?null:mpVarCol(t.orgDiff)} sub={"original "+mpFmtH(t.orgToDate)+" h − spent to date"}/>}
       {hasB&&<MpBig hyp={hyp} label="Variance vs budget" value={t.bgtDiff} unit="h" colour={t.bgtDiff===null?null:mpVarCol(t.bgtDiff)} sub={t.bgtPct===null?"budget − spent to date":(t.bgtPct>0?"+":"")+t.bgtPct+" % · "+(rate?eur(t.bgtDiff)+" · ":"")+(t.bgtDiff<0?"overspent":t.bgtDiff>0?"under budget":"on budget")}/>}
       <MpBig hyp={hyp} label="Variance vs planned" value={t.diff} unit="h" colour={t.diff===null?null:mpVarCol(t.diff)} sub={t.pct===null?"planned − spent to date":(t.pct>0?"+":"")+t.pct+" % · "+(t.diff<0?"above plan":t.diff>0?"below plan":"on plan")}/>
-      <MpBig hyp={hyp} label="Forecast at completion" value={t.eac} unit="h" colour={(hasB?t.eacBgtDiff:t.eacDiff)<0?"#b3302a":"#1e6b3a"} sub={"spent + planned to spend · "+(hasB?mpSigned(t.eacBgtDiff)+" h vs budget"+(rate?" ("+eur(t.eacBgtDiff)+")":""):mpSigned(t.eacDiff)+" h vs planned")}/>
+      {t.byYield&&<MpBig hyp={hyp} label="Forecast with the plan" value={t.eacPlan} unit="h" sub="spent + planned to spend, without the yield"/>}
       <InvBig label="Peak workers" value={t.peak} sub={t.peakWeek?"W"+mpIsoWeek(t.peakWeek)+" · "+fmtDate(t.peakWeek):""}/>
+    </div>}
+    <div className="card" style={{marginBottom:14}}>
+      <div style={{fontWeight:700,fontSize:14,marginBottom:6}}>Hours: budget, planned, real and forecast</div>
+      <MpCurve key={M.rows.length?"on":"off"} M={M} P={P}/>
     </div>
     {!filtered&&(bRec||isAdmin)&&<div className="card" style={{marginBottom:14}}>
       <div style={{display:"flex",alignItems:"center",gap:8,flexWrap:"wrap"}}>
@@ -701,7 +736,8 @@ function MpOverview({M,M0,filtered,fWbs,knownActs,onOpenWeek,onAlignPlan,bRec,me
           {isAdmin&&nAligned>0&&<button className="btn btn-sm" onClick={resetAlign} title="Spread the budget evenly again">↺ Reset adjustments</button>}
         </span>
       </div>
-      {bRec&&<table className="tbl" style={{fontSize:12,marginTop:8}}>
+      {bRec&&<button type="button" onClick={function(){flip("pp_mp_blines",bLines,setBLines);}} style={{background:"none",border:"none",cursor:"pointer",fontFamily:"inherit",fontSize:12,color:"var(--brand-ink,#173b63)",fontWeight:600,padding:"6px 0 0"}}>{bLines?"▾":"▸"} {mpBudgetLines(bRec).length} budget line{mpBudgetLines(bRec).length>1?"s":""}</button>}
+      {bRec&&bLines&&<table className="tbl" style={{fontSize:12,marginTop:8}}>
         <thead><tr><th>Budget WBS</th><th style={{textAlign:"right"}}>Budget €</th><th style={{textAlign:"right"}} title="Awarded to a subcontractor: deducted from the budget">Awarded €</th><th>Awarded to</th>
           <th style={{textAlign:"right"}} title="Budget − awarded: our own manpower">Net €</th><th style={{textAlign:"right"}}>Hours</th><th style={{textAlign:"right"}}>Share</th><th>Note</th></tr></thead>
         <tbody>{mpBudgetLines(bRec).map(function(l){
@@ -726,17 +762,6 @@ function MpOverview({M,M0,filtered,fWbs,knownActs,onOpenWeek,onAlignPlan,bRec,me
     </div>}
     <MpManMonths t={t} hyp={hyp} rate={rate} bRec={bRec} meta={meta} saveMeta={saveMeta} can={can||isAdmin}/>
     <div className="card" style={{marginBottom:14}}>
-      <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:8,flexWrap:"wrap"}}>
-        <div style={{fontWeight:700,fontSize:14}}>Budget, planned and real hours</div>
-        <span style={{fontSize:11,color:"#888"}}>{mode==="weekly"?"bars = real hours by company · lines = budget and planned per week":"running totals: budget, planned and real"}</span>
-        <span style={{marginLeft:"auto",display:"flex",gap:4}}>
-          <button className={"fchip"+(mode==="weekly"?" on":"")} onClick={function(){setMode("weekly");}}>Weekly</button>
-          <button className={"fchip"+(mode==="cumul"?" on":"")} onClick={function(){setMode("cumul");}}>Cumulative</button>
-        </span>
-      </div>
-      <MpChart M={M} mode={mode}/>
-    </div>
-    <div className="card" style={{marginBottom:14}}>
       <div style={{display:"flex",alignItems:"baseline",gap:8,marginBottom:8}}>
         <div style={{fontWeight:700,fontSize:14}}>📝 Notes</div>
         <span style={{fontSize:11,color:"#888"}}>comments on the hours, shared with everyone and printed in the report</span>
@@ -756,12 +781,12 @@ function MpOverview({M,M0,filtered,fWbs,knownActs,onOpenWeek,onAlignPlan,bRec,me
       })}
     </div>
     {worst.length>0&&<div className="card">
-      <div style={{fontWeight:700,fontSize:14,marginBottom:8}}>Largest weekly variances (real vs planned)</div>
-      {worst.map(function(r){
+      <div style={{fontWeight:700,fontSize:14,marginBottom:8}}>Largest weekly variances ({t.hasOrg?"original plan":"planned"} − real)</div>
+      {worst.map(function(z){var r=z.r;
         return <div key={r.week} onClick={function(){onOpenWeek(r.week);}} style={{display:"flex",gap:10,alignItems:"center",padding:"6px 2px",borderBottom:"1px solid #f0ede6",cursor:"pointer",fontSize:12.5}}>
           <b style={{width:44}}>W{mpIsoWeek(r.week)}</b><span style={{color:"#888",width:72}}>{fmtDate(r.week)}</span>
-          <span style={{flex:1,color:"#555"}}>planned {mpFmtH(r.budget)} h{hasB?" · budget "+mpFmtH(r.bgt)+" h":""} · real {mpFmtH(r.real)} h{r.entry&&r.entry.note?" · "+r.entry.note:""}</span>
-          <b style={{color:mpVarCol(r.diff),fontFamily:"var(--font-mono)"}}>{mpSigned(r.diff)} h{r.pct!==null?" ("+(r.pct>0?"+":"")+r.pct+" %)":""}</b>
+          <span style={{flex:1,color:"#555"}}>{t.hasOrg?"original plan":"planned"} {mpFmtH(z.ref)} h{hasB?" · budget "+mpFmtH(r.bgt)+" h":""} · real {mpFmtH(r.real)} h{r.entry&&r.entry.note?" · "+r.entry.note:""}</span>
+          <b style={{color:mpVarCol(z.d),fontFamily:"var(--font-mono)"}}>{mpSigned(z.d)} h{z.pct!==null?" ("+(z.pct>0?"+":"")+z.pct+" %)":""}</b>
         </div>;
       })}
     </div>}
@@ -823,73 +848,14 @@ function MpBudgetEditor({b,knownActs,onSave,onClose}){
   </InvModal>;
 }
 
-function MpChart({M,mode}){
-  var list=M.rows;
-  if(!list.length)return <div style={{color:"#9b968b",fontSize:12}}>No week yet.</div>;
-  var hasB=M.tot.hasBgt;
-  var top=M.companies.filter(function(c){return c.real>0;}).slice(0,MP_TOP),topKeys=top.map(function(c){return c.key;});
-  var hasOthers=M.companies.filter(function(c){return c.real>0;}).length>MP_TOP;
-  var W=Math.max(640,list.length*22+70),H=280,L=56,R=14,T=12,B=40;
-  var iw=W-L-R,ih=H-T-B,bw=Math.max(4,Math.min(20,iw/list.length*0.7));
-  function x(i){return L+(i+0.5)*iw/list.length;}
-  var max=1;
-  list.forEach(function(r){max=Math.max(max,mode==="cumul"?Math.max(r.cumB,r.cumR,r.cumG):Math.max(r.real,r.budget,r.bgt));});
-  var step=Math.pow(10,Math.floor(Math.log10(max)));var nice=[1,2,2.5,5,10].map(function(m){return m*step;}).find(function(v){return max/v<=6;})||step*10;
-  var top_=Math.ceil(max/nice)*nice;
-  function y(v){return T+ih-(v/top_)*ih;}
-  var ticks=[];for(var v=0;v<=top_+1e-9;v+=nice)ticks.push(v);
-  function line(get,col,dash,only){
-    var pts=list.map(function(r,i){if(only&&!only(r))return null;return [x(i),y(get(r))];});
-    var segs=[],cur=[];pts.forEach(function(p){if(p)cur.push(p);else if(cur.length){segs.push(cur);cur=[];}});if(cur.length)segs.push(cur);
-    return segs.map(function(sg,k){return <polyline key={col+k} points={sg.map(function(p){return p[0]+","+p[1];}).join(" ")} fill="none" stroke={col} strokeWidth="2" strokeDasharray={dash||""}/>;});
-  }
-  var ci=M.tot.cutoff?list.findIndex(function(r){return r.week===M.tot.cutoff;}):-1;
-  var labelEvery=Math.max(1,Math.ceil(list.length/16));
-  return <div style={{overflowX:"auto"}}>
-    <svg width={W} height={H} style={{display:"block",fontFamily:"var(--font-mono)"}}>
-      {ticks.map(function(v){return <g key={v}><line x1={L} x2={W-R} y1={y(v)} y2={y(v)} stroke="#efece5"/>
-        <text x={L-6} y={y(v)+3} fontSize="9.5" textAnchor="end" fill="#9b968b">{invFmt(v,0)}</text></g>;})}
-      {mode==="weekly"&&list.map(function(r,i){
-        var acc=0,byC={};((r.entry&&r.entry.real)||[]).forEach(function(z){var k=mpCompanyKey(z.company)||"(no company)";k=topKeys.indexOf(k)>=0?k:"__others";byC[k]=(byC[k]||0)+_invNum(z.hours);});
-        var keys=topKeys.concat(hasOthers?["__others"]:[]);
-        return <g key={r.week}>{keys.map(function(k,c){
-          var h=byC[k]||0;if(!h)return null;
-          var y0=y(acc+h),hh=y(acc)-y(acc+h);acc+=h;
-          return <rect key={k} x={x(i)-bw/2} y={y0} width={bw} height={Math.max(0.5,hh)} fill={k==="__others"?"#b9b4a8":MP_COMPANY_COLS[c%MP_COMPANY_COLS.length]}/>;
-        })}
-        <rect x={x(i)-bw/2} y={T} width={bw} height={ih} fill="transparent"><title>{mpWeekLabel(r.week)+"\nWorkers planned "+r.workers+(hasB?"\nBudget "+mpFmtH(r.bgt)+" h":"")+"\nPlanned "+mpFmtH(r.budget)+" h\nReal "+(r.hasR?mpFmtH(r.real)+" h":"—")+(r.diff!==null?"\nVariance vs planned "+mpSigned(r.diff)+" h":"")}</title></rect></g>;
-      })}
-      {mode==="weekly"&&hasB&&line(function(r){return r.bgt;},MP_COL_BGT,"6 3")}
-      {mode==="weekly"&&line(function(r){return r.budget;},MP_COL_BUDGET)}
-      {mode==="cumul"&&hasB&&line(function(r){return r.cumG;},MP_COL_BGT,"6 3")}
-      {mode==="cumul"&&line(function(r){return r.cumB;},MP_COL_BUDGET)}
-      {mode==="cumul"&&line(function(r){return r.cumR;},MP_COL_REAL,"",function(r){return r.toDate;})}
-      {mode==="cumul"&&list.map(function(r,i){return <rect key={"t"+i} x={x(i)-iw/list.length/2} y={T} width={iw/list.length} height={ih} fill="transparent">
-        <title>{mpWeekLabel(r.week)+(hasB?"\nBudget cumul. "+mpFmtH(r.cumG)+" h":"")+"\nPlanned cumul. "+mpFmtH(r.cumB)+" h"+(r.toDate?"\nReal cumul. "+mpFmtH(r.cumR)+" h":"")}</title></rect>;})}
-      {ci>=0&&<g><line x1={x(ci)} x2={x(ci)} y1={T} y2={T+ih} stroke="#14171c" strokeDasharray="3 3"/><text x={x(ci)+3} y={T+9} fontSize="9" fill="#14171c">cut-off</text></g>}
-      {list.map(function(r,i){return i%labelEvery?null:<text key={"l"+i} x={x(i)} y={H-B+14} fontSize="9.5" textAnchor="middle" fill="#6f6b62">W{mpIsoWeek(r.week)}</text>;})}
-      <text x={x(0)} y={H-B+27} fontSize="9" textAnchor="start" fill="#9b968b">{fmtDate(list[0].week)}</text>
-      {list.length>1&&<text x={x(list.length-1)} y={H-B+27} fontSize="9" textAnchor="end" fill="#9b968b">{fmtDate(list[list.length-1].week)}</text>}
-      <line x1={L} x2={W-R} y1={T+ih} y2={T+ih} stroke="#c9c4b8"/>
-    </svg>
-    <div style={{display:"flex",gap:12,flexWrap:"wrap",fontSize:11,color:"#6f6b62",marginTop:6}}>
-      {hasB&&<span style={{display:"flex",alignItems:"center",gap:4}}><span style={{width:16,height:0,borderTop:"2px dashed "+MP_COL_BGT}}/>Budget</span>}
-      <span style={{display:"flex",alignItems:"center",gap:4}}><span style={{width:16,height:2,background:MP_COL_BUDGET}}/>Planned</span>
-      {mode==="cumul"&&<span style={{display:"flex",alignItems:"center",gap:4}}><span style={{width:16,height:2,background:MP_COL_REAL}}/>Real</span>}
-      {mode==="weekly"&&top.map(function(c,k){return <span key={c.key} style={{display:"flex",alignItems:"center",gap:4}}><span style={{width:10,height:10,borderRadius:2,background:MP_COMPANY_COLS[k%MP_COMPANY_COLS.length]}}/>{c.name}</span>;})}
-      {mode==="weekly"&&hasOthers&&<span style={{display:"flex",alignItems:"center",gap:4}}><span style={{width:10,height:10,borderRadius:2,background:"#b9b4a8"}}/>Others</span>}
-    </div>
-  </div>;
-}
-
 // ---------------------------------------------------------------- printable report
 // Standalone HTML in a new tab (openReport, app-reports.js): figures, cumulative curves, months,
 // weeks, WBS, companies and the notes.
-function mpReportChart(M){
-  var list=M.rows;if(!list.length)return "";
+function mpReportChart(M,P){
+  var list=mpCurveRows(M,P);if(!list.length)return "";
   var hasB=M.tot.hasBgt,W=900,H=260,L=60,R=12,T=12,B=34,iw=W-L-R,ih=H-T-B;
   function x(i){return L+(i+0.5)*iw/list.length;}
-  var max=1;list.forEach(function(r){max=Math.max(max,r.cumB,r.cumR,r.cumG);});
+  var max=1;list.forEach(function(r){max=Math.max(max,r.cumB,r.cumR||0,r.cumG||0,r.cumO||0,r.cumF||0,r.cumE||0);});
   var step=Math.pow(10,Math.floor(Math.log10(max)));var nice=[1,2,2.5,5,10].map(function(m){return m*step;}).find(function(v){return max/v<=6;})||step*10;
   var top=Math.ceil(max/nice)*nice;
   function y(v){return T+ih-(v/top)*ih;}
@@ -903,12 +869,13 @@ function mpReportChart(M){
   list.forEach(function(r,i){if(i%every===0)g+='<text x="'+x(i)+'" y="'+(H-B+13)+'" font-size="9" text-anchor="middle" fill="#666">W'+mpIsoWeek(r.week)+'</text>';});
   var ci=M.tot.cutoff?list.findIndex(function(r){return r.week===M.tot.cutoff;}):-1;
   if(ci>=0)g+='<line x1="'+x(ci)+'" x2="'+x(ci)+'" y1="'+T+'" y2="'+(T+ih)+'" stroke="#14171c" stroke-dasharray="3 3"/><text x="'+(x(ci)+3)+'" y="'+(T+9)+'" font-size="9">cut-off</text>';
-  g+=(hasB?pl(function(r){return r.cumG;},MP_COL_BGT,"6 3"):"")+pl(function(r){return r.cumB;},MP_COL_BUDGET)+pl(function(r){return r.cumR;},MP_COL_REAL,"",function(r){return r.toDate;});
+  g+=(hasB?pl(function(r){return r.cumG;},MP_COL_BGT,"6 3"):"")+pl(function(r){return r.cumB;},MP_COL_BUDGET)+pl(function(r){return r.cumR;},MP_COL_REAL,"",function(r){return r.cumR!==null;})+
+    (M.tot.hasOrg?pl(function(r){return r.cumO;},MP_COL_ORG,"2 3"):"")+pl(function(r){return r.cumE;},MP_COL_EARN,"",function(r){return r.cumE!==null;})+pl(function(r){return r.cumF;},MP_COL_REAL,"5 4",function(r){return r.cumF!==null;});
   g+='<line x1="'+L+'" x2="'+(W-R)+'" y1="'+(T+ih)+'" y2="'+(T+ih)+'" stroke="#bbb"/>';
-  var leg=(hasB?'<span><i style="border-top:2px dashed '+MP_COL_BGT+'"></i>Budget</span>':'')+'<span><i style="border-top:2px solid '+MP_COL_BUDGET+'"></i>Planned</span><span><i style="border-top:2px solid '+MP_COL_REAL+'"></i>Real</span>';
+  var leg=(hasB?'<span><i style="border-top:2px dashed '+MP_COL_BGT+'"></i>Budget</span>':'')+'<span><i style="border-top:2px solid '+MP_COL_BUDGET+'"></i>Planned</span><span><i style="border-top:2px solid '+MP_COL_REAL+'"></i>Real</span>'+(M.tot.hasOrg?'<span><i style="border-top:2px dotted '+MP_COL_ORG+'"></i>Original plan</span>':'')+(P&&P.earnAt?'<span><i style="border-top:2px solid '+MP_COL_EARN+'"></i>Earned</span>':'')+(P&&M.tot.cutoff?'<span><i style="border-top:2px dashed '+MP_COL_REAL+'"></i>Forecast</span>':'');
   return '<svg viewBox="0 0 '+W+' '+H+'" width="100%" style="max-width:'+W+'px;font-family:IBM Plex Mono,monospace">'+g+'</svg><div class="mp-leg">'+leg+'</div>';
 }
-function mpOpenReport(M,bRec,notes,filterLabel,bWbs,hyp){
+function mpOpenReport(M,bRec,notes,filterLabel,bWbs,hyp,P){
   var t=M.tot,hasB=t.hasBgt,rate=mpBudgetRate(bRec);
   function h(v){return v===null||v===undefined||!isFinite(v)?"—":invFmt(v,0);}
   function sg(v){return v===null||v===undefined||!isFinite(v)?"—":mpSigned(v);}
@@ -919,10 +886,12 @@ function mpOpenReport(M,bRec,notes,filterLabel,bWbs,hyp){
   kpi.push(["Planned",h(t.budget)+" h",t.planStart?fmtDate(t.planStart)+" → "+fmtDate(addCalDays(t.planEnd,6)):""],["Planned to date",h(t.budgetToDate)+" h",mpMissTxt(t).replace(/^ · /,"")],
     ["Spent to date",h(t.real)+" h",eur(t.real)]);
   if(hasB)kpi.push(["Variance vs budget",sg(t.bgtDiff)+" h",(t.bgtPct!==null?(t.bgtPct>0?"+":"")+t.bgtPct+" % · ":"")+eur(t.bgtDiff)]);
+  if(t.hasOrg)kpi.push(["Variance vs original plan",sg(t.orgDiff)+" h","original to date "+h(t.orgToDate)+" h"]);
+  if(P&&P.gain!==null)kpi.push(["Hours gained / lost",sg(P.gain)+" h","earned "+h(P.earned)+" − spent "+h(P.spent)+" h · "+P.nYield+" of "+P.n+" WBS"]);
   kpi.push(["Variance vs planned",sg(t.diff)+" h",t.pct!==null?(t.pct>0?"+":"")+t.pct+" %":""],
     ["Remaining to spend",h(hasB?t.bgt-t.real:t.remaining)+" h",hasB?"budget − spent to date":"no budget: planned to spend"],
     ["Planned to spend",h(t.remaining)+" h",t.cutoff?"plan after W"+mpIsoWeek(t.cutoff):"whole plan"],
-    ["Forecast at completion",h(t.eac)+" h",hasB?sg(t.eacBgtDiff)+" h vs budget":sg(t.eacDiff)+" h vs planned"]);
+    ["Forecast at completion",h(t.eac)+" h",(hasB?sg(t.eacBgtDiff)+" h vs budget":sg(t.eacDiff)+" h vs planned")+(t.byYield?" · at the real yield":"")+(P&&P.finish?" · end "+mpFinTxt(P.finish):"")]);
   var html='<style>.mp h1{font-size:20px;margin:0 0 2px}.mp h2{font-size:14px;margin:18px 0 6px;border-bottom:2px solid #14171c;padding-bottom:3px}'+
     '.mp .sub{color:#666;font-size:11.5px;margin-bottom:10px}.mp table{border-collapse:collapse;width:100%;font-size:10.5px}'+
     '.mp th,.mp td{border-bottom:1px solid #e6e2d8;padding:3px 5px;text-align:right}.mp th:first-child,.mp td:first-child{text-align:left}'+
@@ -947,7 +916,7 @@ function mpOpenReport(M,bRec,notes,filterLabel,bWbs,hyp){
       bl.map(function(l){var net=mpLineNet(l),aw=_invNum(l.awarded);return '<tr><td>'+esc(l.wbs||"(no WBS)")+'</td><td>'+invFmt(_invNum(l.amount),0)+'</td><td>'+(aw?"− "+invFmt(aw,0):"—")+'</td><td style="text-align:left">'+esc(l.awardedTo||"")+'</td><td>'+invFmt(net,0)+'</td><td>'+(rate?invFmt(net/rate,0):"—")+'</td><td style="text-align:left">'+esc(l.note||"")+'</td></tr>';}).join("")+
       '<tr class="tot"><td>Total</td><td>'+invFmt(mpBudgetAmount(bRec,"","gross"),0)+'</td><td>'+(mpBudgetAmount(bRec,"","awarded")?"− "+invFmt(mpBudgetAmount(bRec,"","awarded"),0):"—")+'</td><td></td><td>'+invFmt(mpBudgetAmount(bRec),0)+'</td><td>'+(rate?invFmt(mpBudgetAmount(bRec)/rate,0):"—")+'</td><td></td></tr></tbody></table>';
   }
-  html+='<h2>Cumulative hours</h2>'+mpReportChart(M);
+  html+='<h2>Cumulative hours</h2>'+mpReportChart(M,P)+mpReportProd(P);
   // months
   html+='<h2>Months</h2><table><thead><tr><th>Month</th>'+(hasB?'<th>Budget</th>':'')+'<th>Planned</th><th>Planned to date</th><th>Real</th><th>Variance vs planned</th>'+(hasB?'<th>Cumul. budget</th>':'')+'<th>Cumul. planned</th><th>Cumul. real</th></tr></thead><tbody>';
   M.months.forEach(function(m){html+='<tr><td>'+mpMonthLabel(m.month)+'</td>'+(hasB?'<td>'+h(m.bgt)+'</td>':'')+'<td>'+h(m.budget)+'</td><td>'+(m.budgetToDate?h(m.budgetToDate):"—")+'</td><td>'+(m.hasR?h(m.real):"—")+'</td><td'+vc(m.diff)+'>'+sg(m.diff)+'</td>'+(hasB?'<td>'+h(m.cumG)+'</td>':'')+'<td>'+h(m.cumB)+'</td><td>'+(m.hasR?h(m.cumR):"—")+'</td></tr>';});
@@ -981,7 +950,7 @@ function mpOpenReport(M,bRec,notes,filterLabel,bWbs,hyp){
 // ---------------------------------------------------------------- plan
 // One line per trade / team: workers × weeks × hours per worker. The grid underneath is the
 // histogram: a cell changes the head count of one week only (empty = the line's default).
-function MpPlan({plan,savePlan,M,can,known,isAdmin,onAlign,onUndoAlign,planAlign}){
+function MpPlan({plan,savePlan,M,can,known,isAdmin,onAlign,onUndoAlign,planAlign,base,onKeep}){
   const [edit,setEdit]=useState(null);
   // every week of the project (plan, budget and real), so a line can be extended from the grid
   var weeks=M.rows.map(function(r){return r.week;});
@@ -1033,6 +1002,10 @@ function MpPlan({plan,savePlan,M,can,known,isAdmin,onAlign,onUndoAlign,planAlign
         </span>
       </div>
       {planAlign&&<div style={{fontSize:11.5,color:"#b35c00",marginBottom:8}}>Planned aligned on the real up to W{mpIsoWeek(planAlign.cutoff)} ({fmtDate(planAlign.cutoff)}) on {fmtDate(planAlign.at)}{planAlign.by?" by "+planAlign.by:""}: the head counts of those weeks are real hours ÷ hours per worker.</div>}
+      {(base||(isAdmin&&lines.length>0))&&<div style={{fontSize:11.5,color:"#6f6b62",marginBottom:8,display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
+        {base?<span><b>Original plan: {invFmt(M.tot.org,0)} h</b> · {base.recovered?"as it was before the alignment of "+fmtDate(base.at):"kept on "+fmtDate(base.at)+(base.by?" by "+base.by:"")+(base.auto?" (before the alignment on the real)":"")} · shown on the curve and in the variances</span>
+          :<span>No original plan kept: it is kept by itself the first time the plan is aligned on the real.</span>}
+        {isAdmin&&<button className="btn btn-sm" onClick={onKeep} title="The variances against the original plan are measured from today's plan">{base?"Replace by today's plan":"Keep today's plan as the original"}</button>}</div>}
       {!lines.length&&<div style={{color:"#9b968b",fontSize:12}}>No plan yet. Add one line per trade or team, e.g. “Formwork carpenters — 12 workers — W43 to W8 — 48 h”.</div>}
       {lines.length>0&&<table className="tbl tbl-cards" style={{fontSize:12}}>
         <thead><tr><th>Trade / team</th><th>Company</th><th style={{textAlign:"right"}}>Workers</th><th>From</th><th>To</th>
@@ -1166,14 +1139,15 @@ function MpWeeks({M,onOpen,can}){
   return <div className="card" style={{padding:0,overflowX:"auto"}}>
     <table className="tbl tbl-cards" style={{fontSize:12,margin:0}}>
       <thead><tr>
-        <th>Week</th><th style={{textAlign:"right"}}>Workers</th>{M.tot.hasBgt&&<th style={{textAlign:"right"}}>Budget</th>}<th style={{textAlign:"right"}}>Planned</th><th style={{textAlign:"right"}}>Real</th>
+        <th>Week</th><th style={{textAlign:"right"}}>Workers</th>{M.tot.hasBgt&&<th style={{textAlign:"right"}}>Budget</th>}{M.tot.hasOrg&&<th style={{textAlign:"right"}} title="The plan before it was aligned on the real">Original plan</th>}<th style={{textAlign:"right"}}>Planned</th><th style={{textAlign:"right"}}>Real</th>
+        {M.tot.hasOrg&&<th style={{textAlign:"right"}} title="Original plan − real (< 0 = more hours spent)">Var. original</th>}
         <th style={{textAlign:"right"}} title="Planned − real (< 0 = more hours spent than planned)">Variance</th>
         <th style={{textAlign:"right"}} title={"Running totals: "+(M.tot.hasBgt?"budget / ":"")+"planned / real"}>Cumul. {M.tot.hasBgt?"B / ":""}P / R</th>
         <th style={{textAlign:"right"}} title="Running variance to date">Cumul. var.</th>
         <th>Companies</th><th>Note</th>
       </tr></thead>
       <tbody>{list.map(function(r){
-        if(r.sep)return <tr key="sep"><td colSpan={M.tot.hasBgt?10:9} style={{background:"#f5f3ee",fontSize:11,fontWeight:700,color:"#6f6b62",textTransform:"uppercase",letterSpacing:".06em"}}>
+        if(r.sep)return <tr key="sep"><td colSpan={(M.tot.hasBgt?10:9)+(M.tot.hasOrg?2:0)} style={{background:"#f5f3ee",fontSize:11,fontWeight:700,color:"#6f6b62",textTransform:"uppercase",letterSpacing:".06em"}}>
           Plan ahead · {ahead.length} week{ahead.length!==1?"s":""} · planned {invFmt(ahead.reduce(function(a,x){return a+x.budget;},0),0)} h{M.tot.hasBgt?" · budget "+invFmt(ahead.reduce(function(a,x){return a+x.bgt;},0),0)+" h":""}</td></tr>;
         var real=((r.entry&&r.entry.real)||[]).slice().sort(function(a,b){return _invNum(b.hours)-_invNum(a.hours);});
         var future=M.tot.cutoff?r.week>M.tot.cutoff:true;
@@ -1182,8 +1156,10 @@ function MpWeeks({M,onOpen,can}){
           <td className="card-main" style={{whiteSpace:"nowrap"}}><b>W{mpIsoWeek(r.week)}</b> <span style={{color:"#888"}}>{fmtDate(r.week)}</span>{r.src==="manual"&&<span title="No plan line covers this week: the planned figure is the manual one" style={{fontSize:10,color:"#b35c00",marginLeft:4}}>manual</span>}</td>
           <td data-l="Workers" style={{textAlign:"right",fontFamily:"var(--font-mono)"}}>{r.workers?invFmt(r.workers,1):"—"}</td>
           {M.tot.hasBgt&&<td data-l="Budget" style={{textAlign:"right",fontFamily:"var(--font-mono)",color:MP_COL_BGT}}>{r.bgt?invFmt(r.bgt,0):"—"}</td>}
+          {M.tot.hasOrg&&<td data-l="Original plan" style={{textAlign:"right",fontFamily:"var(--font-mono)",color:MP_COL_ORG}}>{r.org?invFmt(r.org,0):"—"}</td>}
           <td data-l="Planned" style={{textAlign:"right",fontFamily:"var(--font-mono)",color:MP_COL_BUDGET}}>{r.budget?invFmt(r.budget,0):"—"}</td>
           <td data-l="Real" style={{textAlign:"right",fontFamily:"var(--font-mono)",fontWeight:700,color:MP_COL_REAL}}>{r.hasR?invFmt(r.real,0):r.missing?<span style={{color:"#b35c00",fontSize:11}}>to enter</span>:"—"}</td>
+          {M.tot.hasOrg&&vcell(r.hasR?r.org-r.real:null,r.hasR&&r.org?Math.round((r.org-r.real)/r.org*100):null)}
           {vcell(r.diff,r.pct)}
           <td data-l="Cumulative" style={{textAlign:"right",fontFamily:"var(--font-mono)",color:"#888",whiteSpace:"nowrap"}}>{M.tot.hasBgt?<span style={{color:MP_COL_BGT}}>{invFmt(r.cumG,0)} / </span>:null}<span style={{color:MP_COL_BUDGET}}>{invFmt(r.cumB,0)}</span> / <span style={{color:MP_COL_REAL}}>{r.toDate?invFmt(r.cumR,0):"—"}</span></td>
           <td data-l="Cumul. var." style={{textAlign:"right",fontFamily:"var(--font-mono)",color:cd===null?"#ccc":mpVarCol(cd)}}>{cd===null?"—":mpSigned(cd)}</td>
