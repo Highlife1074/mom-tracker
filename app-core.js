@@ -638,7 +638,7 @@ function mergeListChanges(base,next,remote){
       if(Array.isArray(b[k])&&Array.isArray(x[k])&&Array.isArray(r[k])){
         var inner=mergeListChanges(b[k],x[k],r[k]);
         u[k]=inner.noop?r[k]:inner.list;
-      }else if(k==="weeklyActuals"||k==="weeklyByPart"){u[k]=mergeMapChanges(b[k],x[k],r[k]);kpiMaps=true;}
+      }else if(k==="weeklyActuals"||k==="weeklyByPart"||k==="planByWeek"){u[k]=mergeMapChanges(b[k],x[k],r[k]);kpiMaps=true;}
       else u[k]=x[k];
     });
     // KPI: a week typed by zone always totals its zones, whoever typed each of them.
@@ -782,6 +782,7 @@ var NAV_VIEWS={
   qadocs:{icon:"🛡️",label:"WMS/ITP",kw:"quality method statement itp wms qualite"},
   packages:{icon:"🗂️",label:"Department",kw:"departments departement"},
   zone:{icon:"🏢",label:"Zone",kw:"schedule planning rooms ppi kpi readiness pieces"},
+  kpis:{icon:"📊",label:"KPI",long:"KPI of every zone",kw:"kpi progress avancement quantites courbe retard"},
   manpower:{icon:"👷",label:"Manpower",kw:"workers hours effectifs heures main oeuvre"},
   concrete:{icon:"🧱",label:"Concrete",kw:"pours beton coulage"},
   steel:{icon:"🔩",label:"Steel",kw:"rebar mesh dockets acier ferraillage"},
@@ -798,7 +799,7 @@ var NAV_VIEWS={
 var NAV_SECTIONS=[
   {id:"follow",icon:"✅",label:"Follow-up",color:"#2f6fb0",views:["global","moms","notes","submissions","trackers","timeline"]},
   {id:"proc",icon:"📦",label:"Procurement",color:"#a86f12",views:["myprocurement","tenders","procflow","materials","qadocs","packages"]},
-  {id:"site",icon:"🏗️",label:"Site",color:"#2e7a57",views:["zone","manpower","concrete","steel","inventory"]},
+  {id:"site",icon:"🏗️",label:"Site",color:"#2e7a57",views:["zone","kpis","manpower","concrete","steel","inventory"]},
   {id:"contract",icon:"📋",label:"Contract",color:"#74508f",views:["contracts","awn","contractors"]},
   {id:"dash",icon:"📈",label:"Dashboard",color:"#0f7584",views:["dashboard"]},
   {id:"settings",icon:"⚙️",label:"Settings",color:"#55657a",views:["settings"],bottom:true}
@@ -4436,76 +4437,6 @@ function DocumentsView({tasks,tenders,contractors,packages,people,saveTasks,onNa
   </div>;
 }
 
-function KPICurveChart({kpi,weeks}){
-  if(!weeks||weeks.length===0)return <div style={{padding:20,textAlign:"center",color:"#bbb",fontSize:12}}>No date range set.</div>;
-  var W=680,H=220,padL=50,padR=16,padT=14,padB=28;
-  var chartW=W-padL-padR,chartH=H-padT-padB;
-  var target=Number(kpi.totalTarget)||0;
-
-  // Status, paces and finishes come from kpiPace (app-zone.js), like the tiles under the curve.
-  // The week in progress is drawn only once a quantity is typed.
-  var actualWeeks=weeks.filter(function(w){return w.isPast||w.typed;});
-  var pace=kpiPace(kpi,weeks),projAvg=null,projLast3=null;
-  function buildProjection(rate,fin){
-    if(!(rate>0)||!fin)return{pts:[],finishLabel:"no finish at current rate"};
-    var pts=[[pace.ref.weekIndex,pace.ref.actualCum]];
-    for(var j=pace.ref.weekIndex+1;j<weeks.length&&j<=fin.index;j++)pts.push([j,Math.min(target,pace.ref.actualCum+rate*(j-pace.ref.weekIndex))]);
-    return{pts:pts,finishLabel:fmtDate(fin.monday)+(fin.late?" (after the planned end)":"")};
-  }
-  if(pace.ref&&pace.avg>0&&pace.remaining>0){
-    projAvg=buildProjection(pace.avg,pace.avgFinish);
-    projLast3=buildProjection(pace.last3,pace.last3Finish);
-  }
-
-  var maxVal=Math.max(target,...weeks.map(function(w){return w.actualCum;}),
-    projAvg?Math.max(0,...projAvg.pts.map(function(p){return p[1];})):0,
-    projLast3?Math.max(0,...projLast3.pts.map(function(p){return p[1];})):0,1);
-  function xAt(i){return padL+(weeks.length<=1?0:(chartW*i/(weeks.length-1)));}
-  function yAt(v){return padT+chartH-(chartH*v/maxVal);}
-  var plannedPts=weeks.map(function(w,i){return xAt(i)+","+yAt(w.plannedCum);}).join(" ");
-  var actualPts=actualWeeks.map(function(w){return xAt(w.weekIndex)+","+yAt(w.actualCum);}).join(" ");
-  var projAvgPts=projAvg&&projAvg.pts.length?projAvg.pts.map(function(p){return xAt(p[0])+","+yAt(p[1]);}).join(" "):"";
-  var projLast3Pts=projLast3&&projLast3.pts.length?projLast3.pts.map(function(p){return xAt(p[0])+","+yAt(p[1]);}).join(" "):"";
-  var gridLines=[0,0.25,0.5,0.75,1].map(function(f){return Math.round(maxVal*f);});
-
-  return <div style={{marginBottom:14}}>
-  <svg viewBox={"0 0 "+W+" "+H} style={{width:"100%",height:"auto",background:"#fafaf8",borderRadius:8,border:"1px solid #e8e6df"}}>
-    {gridLines.map(function(v,i){var y=yAt(v);return <g key={i}>
-      <line x1={padL} y1={y} x2={W-padR} y2={y} stroke="#e8e6df" strokeWidth="1"/>
-      <text x={padL-6} y={y+3} fontSize="9" fill="#aaa" textAnchor="end">{v.toLocaleString()}</text>
-    </g>;})}
-    {weeks.filter(function(w,i){return i%Math.ceil(weeks.length/8||1)===0||i===weeks.length-1;}).map(function(w){
-      var i=weeks.indexOf(w);
-      return <text key={w.monday} x={xAt(i)} y={H-8} fontSize="8" fill="#aaa" textAnchor="middle">{fmtDate(w.monday).slice(0,5)}</text>;
-    })}
-    {weeks.filter(function(w,i){return i%Math.ceil(weeks.length/8||1)===0||i===weeks.length-1;}).map(function(w){
-      var i=weeks.indexOf(w);
-      return <text key={"pv"+w.monday} x={xAt(i)} y={yAt(w.plannedCum)-6} fontSize="8" fill="#c9a84c" textAnchor="middle">{w.plannedCum.toLocaleString()}</text>;
-    })}
-    <polyline points={plannedPts} fill="none" stroke="#c9a84c" strokeWidth="2" strokeDasharray="5,4"/>
-    {projAvgPts&&<polyline points={projAvgPts} fill="none" stroke="#0f5299" strokeWidth="1.5" strokeDasharray="6,3" opacity="0.55"/>}
-    {projLast3Pts&&<polyline points={projLast3Pts} fill="none" stroke="#4a4740" strokeWidth="1.2" strokeDasharray="2,3" opacity="0.65"/>}
-    {actualPts&&<polyline points={actualPts} fill="none" stroke="#0f5299" strokeWidth="2.5"/>}
-    {actualWeeks.map(function(w){return <g key={w.monday}>
-      <circle cx={xAt(w.weekIndex)} cy={yAt(w.actualCum)} r="3" fill="#0f5299"/>
-      <text x={xAt(w.weekIndex)} y={yAt(w.actualCum)-7} fontSize="8" fontWeight="700" fill="#0f5299" textAnchor="middle">{w.actualCum.toLocaleString()}</text>
-    </g>;})}
-    <line x1={padL} y1={padT} x2={padL} y2={H-padB} stroke="#ccc" strokeWidth="1"/>
-    <line x1={padL} y1={H-padB} x2={W-padR} y2={H-padB} stroke="#ccc" strokeWidth="1"/>
-    <g transform={"translate("+(W-160)+",10)"}>
-      <line x1="0" y1="4" x2="16" y2="4" stroke="#c9a84c" strokeWidth="2" strokeDasharray="5,4"/>
-      <text x="20" y="8" fontSize="9" fill="#888">Planned</text>
-      <line x1="80" y1="4" x2="96" y2="4" stroke="#0f5299" strokeWidth="2.5"/>
-      <text x="100" y="8" fontSize="9" fill="#888">Actual</text>
-    </g>
-  </svg>
-  {(projAvg||projLast3)&&<div style={{display:"flex",gap:14,flexWrap:"wrap",marginTop:6,fontSize:10,color:"#888"}}>
-    {projAvg&&<div><span style={{display:"inline-block",width:10,borderTop:"1.5px dashed #0f5299",marginRight:4,opacity:.7}}>&nbsp;</span>Avg to date → {projAvg.finishLabel}</div>}
-    {projLast3&&<div><span style={{display:"inline-block",width:10,borderTop:"1.2px dotted #4a4740",marginRight:4,opacity:.7}}>&nbsp;</span>Last 3 wks → {projLast3.finishLabel}</div>}
-  </div>}
-  </div>;
-}
-
 function NewTasksPopup({tasks,tenders,contractors,onClose}){
   return <div className="overlay" style={{zIndex:800}} onClick={function(e){if(e.target===e.currentTarget)onClose();}}>
     <div style={{background:"#fff",borderRadius:16,width:480,maxWidth:"92vw",maxHeight:"80vh",display:"flex",flexDirection:"column",boxShadow:"0 16px 48px rgba(0,0,0,.25)"}}>
@@ -5287,7 +5218,7 @@ function App(){
       ?[navView("global","My Actions"),navView("settings")]
       :[
         navView("myprocurement"),
-        ...(myAccess.zonePilot?[navView("zone")]:[]),
+        ...(myAccess.zonePilot?[navView("zone"),navView("kpis")]:[]),
         ...(myAccess.steelEditor?[navView("steel")]:[]),
         ...(myAccess.inventoryEditor?[navView("inventory")]:[]),
         ...(myAccess.concreteEditor?[navView("concrete")]:[]),
@@ -5428,9 +5359,10 @@ function App(){
         {view==="steel"&&<SteelView dockets={steelDockets} saveDockets={saveSteelDockets} wbs={steelWbs} saveWbs={saveSteelWbs} periods={steelPeriods} savePeriods={saveSteelPeriods} zones={zones} tasks={tasks} saveTasks={saveT} currentUser={currentUser} isAdmin={isAppAdmin(currentUser)&&!isReadOnly} canEdit={!isReadOnly&&(isAppAdmin(currentUser)||!!(myAccess&&myAccess.steelEditor))}/>}
         {view==="inventory"&&<InventoryView items={invItems} saveItems={saveInvItems} pos={invPos} savePos={saveInvPos} dockets={invDockets} saveDockets={saveInvDockets} issues={invIssues} saveIssues={saveInvIssues} counts={invCounts} saveCounts={saveInvCounts} zones={zones} contractors={contractors} tasks={tasks} saveTasks={saveT} currentUser={currentUser} canEdit={!isReadOnly&&(isAppAdmin(currentUser)||!!(myAccess&&myAccess.inventoryEditor))}/>}
         {view==="concrete"&&<ConcreteView types={conTypes} saveTypes={saveConTypes} wbs={conWbs} saveWbs={saveConWbs} pours={conPours} savePours={saveConPours} cutoffs={conCutoffs} saveCutoffs={saveConCutoffs} schedules={schedules} zones={zones} currentUser={currentUser} canEdit={!isReadOnly&&(isAppAdmin(currentUser)||!!(myAccess&&myAccess.concreteEditor))}/>}
+        {view==="kpis"&&<KpisView kpis={kpis} zones={zones} onOpen={function(k){kpiOpenInZone(k,setView);}}/>}
         {view==="manpower"&&<ManpowerView weeks={manpower} saveWeeks={saveManpower} plan={mpPlan} savePlan={saveMpPlan} meta={mpMeta} saveMeta={saveMpMeta} isAdmin={isAppAdmin(currentUser)} contractors={contractors} currentUser={currentUser} canEdit={!isReadOnly&&(isAppAdmin(currentUser)||!!(myAccess&&myAccess.manpowerEditor))}/>}
         {view==="submissions"&&<ClientSubmissionsView tasks={tasks} tenders={tenders} contractors={contractors} packages={packages} people={people} saveTasks={saveT} onNavTender={navToTender} memory={memoryFor("submissions")} setMemory={function(p){setMemoryFor("submissions",p);}}/>}
-    {view==="dashboard"&&<DashboardView tasks={tasks} trackers={trackers} people={people} tenders={tenders} contractors={contractors} packages={packages} tags={tags} tagrules={tagrules} pkgrules={pkgrules} onJumpOwner={function(name){setJumpOwner(name);setView("global");}} onNavTender={navToTender} memory={memoryFor("dashboard")} setMemory={function(p){setMemoryFor("dashboard",p);}}/>}
+    {view==="dashboard"&&<DashboardView tasks={tasks} trackers={trackers} people={people} tenders={tenders} contractors={contractors} packages={packages} tags={tags} tagrules={tagrules} pkgrules={pkgrules} onJumpOwner={function(name){setJumpOwner(name);setView("global");}} onNavTender={navToTender} kpis={kpis} onOpenKpi={function(k){kpiOpenInZone(k,setView);}} onAllKpis={function(){setView("kpis");}} memory={memoryFor("dashboard")} setMemory={function(p){setMemoryFor("dashboard",p);}}/>}
     {view==="notes"&&<NotesView notes={notes} saveNotes={saveNotes} tasks={tasks} saveTasks={saveT} people={people} zones={zones} packages={packages} tenders={tenders} tags={tags} peopleEmails={peopleEmails} onNavTender={navToTender} memory={memoryFor("notes")} setMemory={function(p){setMemoryFor("notes",p);}}/>}
     {view==="global"&&<GlobalView notes={notes} tasks={tasks} trackers={trackers} tenders={tenders} contractors={contractors} people={people} packages={packages} tags={tags} saveTasks={saveT} saveTrackers={saveX} tagrules={tagrules} pkgrules={pkgrules} jumpOwner={jumpOwner} clearJump={function(){setJumpOwner(null);}} onNavTender={navToTender} memory={memoryFor("global")} setMemory={function(p){setMemoryFor("global",p);}} peopleEmails={peopleEmails} defaultCC={defaultCC} zones={zones} actionsOnly={actionsOnly} currentUser={currentUser}/>}
         {view==="settings"&&<SettingsView subList={subList} saveSubList={saveSubList} subColors={subColors} saveSubColors={saveSubColors} contractors={contractors} tenderRules={tenderRules} saveTenderRules={saveTenderRules} tenders={tenders} tags={tags} saveTags={saveTags} people={people} savePeople={savePeople} packages={packages} savePackages={savePackages} tagrules={tagrules} saveTagrules={saveTagrules} pkgrules={pkgrules} savePkgrules={savePkgrules} apiKey={apiKey} saveApiKey={saveApiKey} improvements={improvements} saveImprovements={saveImprovements} pkgOwners={pkgOwners} savePkgOwners={savePkgOwners} pkgSubcontractors={pkgSubcontractors} savePkgSubcontractors={savePkgSubcontractors} peopleEmails={peopleEmails} savePeopleEmails={savePeopleEmails} defaultCC={defaultCC} saveDefaultCC={saveDefaultCC} peopleAccess={peopleAccess} savePeopleAccess={savePeopleAccess} durations={durations} saveDurations={saveDurations} isAdmin={isAppAdmin(currentUser)} zones={zones} zoneOwners={zoneOwners} saveZoneOwners={saveZoneOwners} saveZones={saveZones} userPrefs={userPrefs} saveUserPrefs={saveUserPrefs} departments={departments} saveDepartments={saveDepartments} allData={{tasks,trackers,tenders,contractors,people,packages,tags,tagrules,pkgrules,improvements,correspondences,awns,pkgOwners,schedules,rooms,moms,meetings,kpis,zones,zoneOwners,subList,subColors,pkgSubcontractors,tenderRules,peopleAccess,peopleEmails,defaultCC,durations,userPrefs,departments,notes,readiness,steelDockets,steelWbs,steelPeriods,conTypes,conWbs,conPours,conCutoffs,manpower,mpPlan,mpMeta}} onImport={function(d){if(d.tasks)saveT(d.tasks);if(d.trackers)saveX(d.trackers);if(d.tenders)saveTenders(d.tenders);if(d.contractors)saveContractors(d.contractors);if(d.people)savePeople(d.people);if(d.packages)savePackages(d.packages);if(d.tags)saveTags(d.tags);if(d.steelDockets)saveSteelDockets(d.steelDockets);if(d.steelWbs)saveSteelWbs(d.steelWbs);if(d.steelPeriods)saveSteelPeriods(d.steelPeriods);if(d.conTypes)saveConTypes(d.conTypes);if(d.conWbs)saveConWbs(d.conWbs);if(d.conPours)saveConPours(d.conPours);if(d.conCutoffs)saveConCutoffs(d.conCutoffs);if(d.manpower)saveManpower(d.manpower);if(d.mpPlan)saveMpPlan(d.mpPlan);if(d.mpMeta)saveMpMeta(d.mpMeta);}}/>}

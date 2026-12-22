@@ -194,6 +194,7 @@ function buildZoneWeeklyReport(zone,schedules,rooms,tasks,tenders,opts){
       '<td>'+rowsT.filter(function(r){return !Object.keys(r.cells||{}).some(function(w){var v=r.cells[w];return v==="actual"||v==="both";});}).length+'</td></tr></table>';
   });
   if(scs.length===0)html+='<div class="none">No schedule for this zone.</div>';
+  if((o.kpis||[]).length)html+='<h3>KPI</h3>'+kpiReportTable(kpiRows(o.kpis),true);
 
   // ---- 2. rooms
   html+='<h2>2 · Room by room</h2><table><tr><th style="width:22%">Room</th><th>Tasks</th><th>Blocking</th><th>Prerequisites</th><th>Status</th></tr>';
@@ -806,7 +807,7 @@ function TrackersView({trackers,setTrackers,saveX,people,packages,tags,tenders,c
 }
 
 
-function DashboardView({tasks,trackers,people,tenders,contractors,packages,tags,tagrules,pkgrules,onJumpOwner,onNavTender,memory,setMemory}){
+function DashboardView({tasks,trackers,people,tenders,contractors,packages,tags,tagrules,pkgrules,onJumpOwner,onNavTender,kpis,onOpenKpi,onAllKpis,memory,setMemory}){
   var mem=memory||{};
   const [dashTab,setDashTab]=useState(mem.dashTab||"overview");
   useEffect(function(){if(setMemory)setMemory({dashTab:dashTab});},[dashTab]);
@@ -930,6 +931,7 @@ function DashboardView({tasks,trackers,people,tenders,contractors,packages,tags,
       </div>
     </div>
 
+    <KpiDashCard kpis={kpis} onOpen={onOpenKpi} onAll={onAllKpis}/>
     <div style={{fontWeight:700,fontSize:14,marginBottom:10}}>By Team Member</div>
 
     <div className="card" style={{marginBottom:16}}>
